@@ -180,6 +180,7 @@ export interface RingPoomsaeScoringTarget {
   activeSide: 'blue' | 'red';
   activePoomsae: 1 | 2;
   showFinalScoreOnScreen: boolean;
+  judgeRevealMode?: 'one_by_one' | 'all_submitted';
   boutKey?: string;
   clearedAt?: number;
   updatedAt: number;
@@ -189,6 +190,7 @@ export interface PoomsaeJudgeBreakdownItem {
   judgeNumber: number;
   label: string;
   submitted: boolean;
+  submittedHidden?: boolean;
   accuracy: number | null;
   presentation: number | null;
   droppedAccuracy: boolean;

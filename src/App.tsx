@@ -1775,6 +1775,7 @@ export default function App() {
   const [ringPoomsaeSelections, setRingPoomsaeSelections] = useSyncedState<Record<number, RingPoomsaeSelection>>('tkd_ring_poomsae_selection', {});
   const [poomsaeJudgeCount, setPoomsaeJudgeCount] = useSyncedState<3 | 5 | 7>('tkd_poomsae_judge_count', 5);
   const [showPoomsaeJudgeBreakdown, setShowPoomsaeJudgeBreakdown] = useSyncedState<boolean>('tkd_show_poomsae_judge_breakdown', true);
+  const [poomsaeJudgeRevealMode, setPoomsaeJudgeRevealMode] = useSyncedState<'one_by_one' | 'all_submitted'>('tkd_poomsae_judge_reveal_mode', 'one_by_one');
   const [ringPoomsaeTargets, setRingPoomsaeTargets] = useSyncedState<Record<number, RingPoomsaeScoringTarget>>('tkd_ring_poomsae_targets', {});
   const [poomsaeJudgeScores, setPoomsaeJudgeScores] = useState<PoomsaeJudgeScore[]>(() => {
     try {
@@ -2128,6 +2129,11 @@ export default function App() {
             : sameBout && existing?.showFinalScoreOnScreen !== undefined
               ? existing.showFinalScoreOnScreen
               : true,
+        judgeRevealMode:
+          patch.judgeRevealMode ??
+          existing?.judgeRevealMode ??
+          poomsaeJudgeRevealMode ??
+          'one_by_one',
         boutKey,
         clearedAt: patch.clearedAt !== undefined ? patch.clearedAt : (sameBout ? existing?.clearedAt : undefined),
         updatedAt: nowMs,
@@ -2250,15 +2256,31 @@ export default function App() {
         }
       }
 
+      const revealMode: 'one_by_one' | 'all_submitted' =
+        target?.judgeRevealMode || poomsaeJudgeRevealMode || 'one_by_one';
       const activeScores = activePoomsaeNo === 2 ? p2Scores : p1Scores;
       const activeRes = activePoomsaeNo === 2 ? p2Res : p1Res;
+      const canRevealBreakdown = revealMode === 'one_by_one' || activeRes.isComplete;
       const judgeBreakdown: PoomsaeJudgeBreakdownItem[] = Array.from({ length: panelSize }, (_, idx) => {
         const judgeNumber = idx + 1;
         const found = activeScores.find((s) => Number(s.judgeNumber) === judgeNumber);
+        if (!canRevealBreakdown) {
+          return {
+            judgeNumber,
+            label: judgeNumber === 1 ? 'Referee' : `Judge ${judgeNumber - 1}`,
+            submitted: false,
+            submittedHidden: Boolean(found),
+            accuracy: null,
+            presentation: null,
+            droppedAccuracy: false,
+            droppedPresentation: false,
+          };
+        }
         return {
           judgeNumber,
           label: judgeNumber === 1 ? 'Referee' : `Judge ${judgeNumber - 1}`,
           submitted: Boolean(found),
+          submittedHidden: false,
           accuracy: found ? clampAccuracy(found.accuracy) : null,
           presentation: found ? clampPresentation(found.presentation) : null,
           droppedAccuracy: Boolean(
@@ -6493,6 +6515,7 @@ export default function App() {
                         poomsaeSelection={ringPoomsaeSelections?.[selectedRingObj.ringNumber] || null}
                         onChangePoomsaeSelection={(field, value) => handleUpdateRingPoomsaeSelection(selectedRingObj.ringNumber, field, value)}
                         defaultPoomsaeJudgeCount={poomsaeJudgeCount}
+                        defaultPoomsaeRevealMode={poomsaeJudgeRevealMode}
                         poomsaeScoringTarget={ringPoomsaeTargets?.[selectedRingObj.ringNumber] || null}
                         poomsaeJudgeScores={poomsaeJudgeScores}
                         poomsaeJudgePresence={poomsaeJudgePresence}
@@ -6999,6 +7022,7 @@ export default function App() {
                       poomsaeSelection={ringPoomsaeSelections?.[ring.ringNumber] || null}
                       onChangePoomsaeSelection={(field, value) => handleUpdateRingPoomsaeSelection(ring.ringNumber, field, value)}
                       defaultPoomsaeJudgeCount={poomsaeJudgeCount}
+                      defaultPoomsaeRevealMode={poomsaeJudgeRevealMode}
                       poomsaeScoringTarget={ringPoomsaeTargets?.[ring.ringNumber] || null}
                       poomsaeJudgeScores={poomsaeJudgeScores}
                       poomsaeJudgePresence={poomsaeJudgePresence}
@@ -7047,6 +7071,7 @@ export default function App() {
                           poomsaeSelection={ringPoomsaeSelections?.[ring.ringNumber] || null}
                           onChangePoomsaeSelection={(field, value) => handleUpdateRingPoomsaeSelection(ring.ringNumber, field, value)}
                           defaultPoomsaeJudgeCount={poomsaeJudgeCount}
+                          defaultPoomsaeRevealMode={poomsaeJudgeRevealMode}
                           poomsaeScoringTarget={ringPoomsaeTargets?.[ring.ringNumber] || null}
                           poomsaeJudgeScores={poomsaeJudgeScores}
                           poomsaeJudgePresence={poomsaeJudgePresence}
@@ -8041,6 +8066,69 @@ export default function App() {
                           )}
                         >
                           Hide
+                        </button>
+                      </div>
+                    </div>
+                    <div className="p-4 bg-slate-50 rounded-xl border border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3 col-span-1 md:col-span-2">
+                      <div>
+                        <p className="text-sm font-bold text-slate-700 font-sans flex items-center gap-2">
+                          <Clock size={15} className="text-red-600" />
+                          Poomsae Screen 2 — Referee &amp; Judge Point Display Timing
+                        </p>
+                        <p className="text-[10px] text-slate-500 font-sans">
+                          Choose whether points show one by one as each judge submits, or wait until the Referee &amp; all Judges have entered
+                        </p>
+                      </div>
+                      <div className="flex bg-slate-200 p-1 rounded-xl shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPoomsaeJudgeRevealMode('one_by_one');
+                            setRingPoomsaeTargets((prev) => {
+                              if (!prev) return prev;
+                              const next = { ...prev };
+                              Object.keys(next).forEach((k) => {
+                                const rNum = Number(k);
+                                if (next[rNum]) {
+                                  next[rNum] = { ...next[rNum], judgeRevealMode: 'one_by_one', updatedAt: Date.now() };
+                                }
+                              });
+                              return next;
+                            });
+                          }}
+                          className={cn(
+                            "px-3.5 py-1.5 text-xs font-black rounded-lg transition-all cursor-pointer whitespace-nowrap",
+                            poomsaeJudgeRevealMode === 'one_by_one'
+                              ? "bg-white text-slate-900 shadow-sm"
+                              : "text-slate-500 hover:text-slate-800"
+                          )}
+                        >
+                          One by One
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPoomsaeJudgeRevealMode('all_submitted');
+                            setRingPoomsaeTargets((prev) => {
+                              if (!prev) return prev;
+                              const next = { ...prev };
+                              Object.keys(next).forEach((k) => {
+                                const rNum = Number(k);
+                                if (next[rNum]) {
+                                  next[rNum] = { ...next[rNum], judgeRevealMode: 'all_submitted', updatedAt: Date.now() };
+                                }
+                              });
+                              return next;
+                            });
+                          }}
+                          className={cn(
+                            "px-3.5 py-1.5 text-xs font-black rounded-lg transition-all cursor-pointer whitespace-nowrap",
+                            poomsaeJudgeRevealMode === 'all_submitted'
+                              ? "bg-white text-slate-900 shadow-sm"
+                              : "text-slate-500 hover:text-slate-800"
+                          )}
+                        >
+                          After All Enter
                         </button>
                       </div>
                     </div>
@@ -9424,6 +9512,7 @@ interface RingCardProps {
   poomsaeSelection?: RingPoomsaeSelection | null;
   onChangePoomsaeSelection?: (field: 'poomsae1' | 'poomsae2', value: string) => void;
   defaultPoomsaeJudgeCount?: 3 | 5 | 7;
+  defaultPoomsaeRevealMode?: 'one_by_one' | 'all_submitted';
   poomsaeScoringTarget?: RingPoomsaeScoringTarget | null;
   poomsaeJudgeScores?: PoomsaeJudgeScore[];
   poomsaeJudgePresence?: Record<string, PoomsaeJudgePresence>;
@@ -10114,7 +10203,7 @@ function AddRingModal({ onClose, onAdd, existingRings, namingMode }: AddRingModa
   );
 }
 
-function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdate, onPointsUpdate, onUpdateTotalBouts, onStart, onDelete, onWinnerSelect, currentEventId, onForceSync, isAutoPull, onToggleAutoPull, user, boutNumberingMode = 'alphanumeric', layout = 'winner', showInspectionPopupSetting = true, onReturnToQueue, onResumeSuspended, onRemoveSuspended, onSuspendCurrentBout, transfers = [], activeNameFontScale, activeClubFontScale, getStageForBout, timerState, defaultTimerSeconds = 90, onStartTimer, onStopTimer, onResetTimer, controllerMode = 'kyorugi', onChangeControllerMode, poomsaeSelection, onChangePoomsaeSelection, defaultPoomsaeJudgeCount = 5, poomsaeScoringTarget, poomsaeJudgeScores = [], poomsaeJudgePresence = {}, onUpdatePoomsaeTarget, onClearPoomsaeScores, onSubmitPoomsaeScore }: RingCardProps & { currentEventId?: string | null, onForceSync?: (data: MatchData) => void }) {
+function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdate, onPointsUpdate, onUpdateTotalBouts, onStart, onDelete, onWinnerSelect, currentEventId, onForceSync, isAutoPull, onToggleAutoPull, user, boutNumberingMode = 'alphanumeric', layout = 'winner', showInspectionPopupSetting = true, onReturnToQueue, onResumeSuspended, onRemoveSuspended, onSuspendCurrentBout, transfers = [], activeNameFontScale, activeClubFontScale, getStageForBout, timerState, defaultTimerSeconds = 90, onStartTimer, onStopTimer, onResetTimer, controllerMode = 'kyorugi', onChangeControllerMode, poomsaeSelection, onChangePoomsaeSelection, defaultPoomsaeJudgeCount = 5, defaultPoomsaeRevealMode = 'one_by_one', poomsaeScoringTarget, poomsaeJudgeScores = [], poomsaeJudgePresence = {}, onUpdatePoomsaeTarget, onClearPoomsaeScores, onSubmitPoomsaeScore }: RingCardProps & { currentEventId?: string | null, onForceSync?: (data: MatchData) => void }) {
   const [syncedNameScale] = useSyncedState<number>('tkd_active_name_font_scale', 100);
   const [syncedClubScale] = useSyncedState<number>('tkd_active_club_font_scale', 100);
   const effectiveNameScale = activeNameFontScale ?? syncedNameScale;
@@ -10988,6 +11077,8 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
                   targetMatches && poomsaeScoringTarget?.showFinalScoreOnScreen !== undefined
                     ? poomsaeScoringTarget.showFinalScoreOnScreen
                     : true;
+                const judgeRevealMode: 'one_by_one' | 'all_submitted' =
+                  poomsaeScoringTarget?.judgeRevealMode || defaultPoomsaeRevealMode || 'one_by_one';
                 const clearedAt = targetMatches && poomsaeScoringTarget?.clearedAt ? poomsaeScoringTarget.clearedAt : 0;
 
                 const boutJudgeScores = poomsaeJudgeScores.filter((s) => {
@@ -11050,6 +11141,32 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
                               {cnt}J
                             </button>
                           ))}
+                        </div>
+                        <div className="inline-flex bg-slate-100 p-0.5 rounded-lg border border-slate-200" title="Show Referee & Judge points One by One as entered, or After All judges enter">
+                          <button
+                            type="button"
+                            onClick={() => onUpdatePoomsaeTarget({ judgeRevealMode: 'one_by_one' })}
+                            className={cn(
+                              "px-2 py-1 text-[10px] font-black uppercase rounded-md transition-all cursor-pointer",
+                              judgeRevealMode === 'one_by_one'
+                                ? "bg-blue-600 text-white shadow-sm"
+                                : "text-slate-600 hover:text-slate-900"
+                            )}
+                          >
+                            One by One
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onUpdatePoomsaeTarget({ judgeRevealMode: 'all_submitted' })}
+                            className={cn(
+                              "px-2 py-1 text-[10px] font-black uppercase rounded-md transition-all cursor-pointer",
+                              judgeRevealMode === 'all_submitted'
+                                ? "bg-amber-400 text-slate-950 shadow-sm"
+                                : "text-slate-600 hover:text-slate-900"
+                            )}
+                          >
+                            After All
+                          </button>
                         </div>
                         <button
                           type="button"
@@ -12132,6 +12249,7 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
             {controllerMode === 'poomsae' && onUpdatePoomsaeTarget && (() => {
               const judgeCount: 3 | 5 | 7 = poomsaeScoringTarget?.judgeCount || defaultPoomsaeJudgeCount || 5;
               const showOnScreen2 = poomsaeScoringTarget?.showFinalScoreOnScreen !== undefined ? poomsaeScoringTarget.showFinalScoreOnScreen : true;
+              const judgeRevealMode: 'one_by_one' | 'all_submitted' = poomsaeScoringTarget?.judgeRevealMode || defaultPoomsaeRevealMode || 'one_by_one';
               const copyIdleUrl = (tag: string, url: string) => {
                 if (navigator.clipboard?.writeText) {
                   navigator.clipboard.writeText(url).then(() => {
@@ -12164,6 +12282,32 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
                             {cnt}J
                           </button>
                         ))}
+                      </div>
+                      <div className="inline-flex bg-slate-100 p-0.5 rounded-lg border border-slate-200" title="Show Referee & Judge points One by One as entered, or After All judges enter">
+                        <button
+                          type="button"
+                          onClick={() => onUpdatePoomsaeTarget({ judgeRevealMode: 'one_by_one' })}
+                          className={cn(
+                            "px-2 py-1 text-[10px] font-black uppercase rounded-md transition-all cursor-pointer",
+                            judgeRevealMode === 'one_by_one'
+                              ? "bg-blue-600 text-white shadow-sm"
+                              : "text-slate-600 hover:text-slate-900"
+                          )}
+                        >
+                          One by One
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onUpdatePoomsaeTarget({ judgeRevealMode: 'all_submitted' })}
+                          className={cn(
+                            "px-2 py-1 text-[10px] font-black uppercase rounded-md transition-all cursor-pointer",
+                            judgeRevealMode === 'all_submitted'
+                              ? "bg-amber-400 text-slate-950 shadow-sm"
+                              : "text-slate-600 hover:text-slate-900"
+                          )}
+                        >
+                          After All
+                        </button>
                       </div>
                       <button
                         type="button"

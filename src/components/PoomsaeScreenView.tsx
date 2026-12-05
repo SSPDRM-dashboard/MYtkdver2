@@ -175,11 +175,17 @@ function PoomsaeJudgeBreakdownTable({
           <div
             key={`hdr-${item.judgeNumber}`}
             className={cn(
-              'h-8 sm:h-10 lg:h-11 px-1.5 rounded-[6px] bg-gradient-to-b from-[#fde047] via-[#facc15] to-[#eab308] border border-amber-200/80 shadow-[0_2px_4px_rgba(0,0,0,0.45)] flex items-center justify-center text-slate-950 font-black tracking-tight leading-none whitespace-nowrap overflow-hidden',
+              'h-8 sm:h-10 lg:h-11 px-1.5 rounded-[6px] bg-gradient-to-b from-[#fde047] via-[#facc15] to-[#eab308] border border-amber-200/80 shadow-[0_2px_4px_rgba(0,0,0,0.45)] flex items-center justify-center gap-1 text-slate-950 font-black tracking-tight leading-none whitespace-nowrap overflow-hidden',
               isSevenJudges ? 'text-[10px] sm:text-xs md:text-sm lg:text-base' : 'text-xs sm:text-base md:text-lg lg:text-xl'
             )}
           >
-            {item.label}
+            <span className="truncate">{item.label}</span>
+            {item.submittedHidden && (
+              <span
+                className="w-2 h-2 sm:w-2.5 sm:h-2.5 rounded-full bg-emerald-600 ring-1 ring-white/80 shrink-0"
+                title="Score submitted — waiting for all judges"
+              />
+            )}
           </div>
         ))}
 
