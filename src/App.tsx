@@ -1882,7 +1882,7 @@ export default function App() {
   };
 
   const getRingBoutKey = (ringNumber: number): string => {
-    const r = rings.find(item => item.ringNumber === ringNumber);
+    const r = rings.find(item => Number(item.ringNumber) === Number(ringNumber));
     const cb = r?.currentBout;
     return cb ? `${cb.eventId || ''}_${cb.bout}` : 'idle';
   };
@@ -2208,7 +2208,9 @@ export default function App() {
     const cb = ringObj.currentBout;
     if (!cb) return { blue: emptySummary, red: emptySummary };
 
-    const target = ringPoomsaeTargets?.[ringObj.ringNumber];
+    const target =
+      ringPoomsaeTargets?.[ringObj.ringNumber] ??
+      (ringPoomsaeTargets as Record<string, RingPoomsaeScoringTarget> | undefined)?.[String(ringObj.ringNumber)];
     const expectedBoutKey = `${cb.eventId || ''}_${cb.bout}`;
     const targetMatches =
       !target?.boutKey || target.boutKey === 'idle' || target.boutKey === expectedBoutKey;
@@ -2239,12 +2241,20 @@ export default function App() {
       const p1Total = p1Res.isComplete ? p1Res.totalScore : null;
       const p2Total = p2Res.isComplete ? p2Res.totalScore : null;
       let finalTotal: number | null = null;
+      let finalAccuracy: number | null = null;
+      let finalPresentation: number | null = null;
       if (p1Total !== null && p2Total !== null) {
         finalTotal = round2((p1Total + p2Total) / 2);
+        finalAccuracy = round2((p1Res.avgAccuracy + p2Res.avgAccuracy) / 2);
+        finalPresentation = round2((p1Res.avgPresentation + p2Res.avgPresentation) / 2);
       } else if (p1Total !== null) {
         finalTotal = p1Total;
+        finalAccuracy = p1Res.avgAccuracy;
+        finalPresentation = p1Res.avgPresentation;
       } else if (p2Total !== null) {
         finalTotal = p2Total;
+        finalAccuracy = p2Res.avgAccuracy;
+        finalPresentation = p2Res.avgPresentation;
       }
 
       let activePoomsaeNo: 1 | 2 = p2Res.submittedCount > 0 ? 2 : 1;
@@ -2302,6 +2312,8 @@ export default function App() {
         p1Total,
         p2Total,
         finalTotal,
+        finalAccuracy,
+        finalPresentation,
         p1Complete: p1Res.isComplete,
         p2Complete: p2Res.isComplete,
         judgeCount: panelSize,
@@ -11096,17 +11108,31 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
                 );
                 const activePanelResult = calculatePoomsaePanelScore(activeTargetScores, judgeCount);
 
-                const computeSideFinal = (side: 'blue' | 'red') => {
+                const computeSideFinalDetails = (side: 'blue' | 'red') => {
                   const sScores = boutJudgeScores.filter((s) => s.side === side);
                   const p1R = calculatePoomsaePanelScore(sScores.filter((s) => s.poomsaeNo === 1), judgeCount);
                   const p2R = calculatePoomsaePanelScore(sScores.filter((s) => s.poomsaeNo === 2), judgeCount);
                   const p1Val = p1R.isComplete ? p1R.totalScore : null;
                   const p2Val = p2R.isComplete ? p2R.totalScore : null;
-                  if (p1Val !== null && p2Val !== null) return round2((p1Val + p2Val) / 2);
-                  return p1Val ?? p2Val;
+                  if (p1Val !== null && p2Val !== null) {
+                    return {
+                      total: round2((p1Val + p2Val) / 2),
+                      accuracy: round2((p1R.avgAccuracy + p2R.avgAccuracy) / 2),
+                      presentation: round2((p1R.avgPresentation + p2R.avgPresentation) / 2),
+                    };
+                  }
+                  if (p1Val !== null) {
+                    return { total: p1Val, accuracy: p1R.avgAccuracy, presentation: p1R.avgPresentation };
+                  }
+                  if (p2Val !== null) {
+                    return { total: p2Val, accuracy: p2R.avgAccuracy, presentation: p2R.avgPresentation };
+                  }
+                  return { total: null, accuracy: null, presentation: null };
                 };
-                const blueFinal = computeSideFinal('blue');
-                const redFinal = hasRedAthlete ? computeSideFinal('red') : null;
+                const blueFinalDetails = computeSideFinalDetails('blue');
+                const redFinalDetails = hasRedAthlete ? computeSideFinalDetails('red') : { total: null, accuracy: null, presentation: null };
+                const blueFinal = blueFinalDetails.total;
+                const redFinal = redFinalDetails.total;
 
                 const copyWithFeedback = (tag: string, url: string) => {
                   if (navigator.clipboard?.writeText) {
@@ -11278,13 +11304,19 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
                       {(() => {
                         const blueScores = boutJudgeScores.filter((s) => s.side === 'blue' && s.poomsaeNo === activePoomsae);
                         const blueRes = calculatePoomsaePanelScore(blueScores, judgeCount);
+                        const blueCanReveal = judgeRevealMode === 'one_by_one' || blueRes.isComplete;
                         return (
                           <div className="bg-blue-950/20 border-2 border-blue-500/40 rounded-2xl p-3.5 space-y-3">
-                            <div className="flex items-center justify-between">
+                            <div className="flex items-center justify-between gap-2">
                               <span className="text-xs font-black uppercase text-[#00a2e8] flex items-center gap-1.5">
                                 Chung (Blue) · P{activePoomsae}
                               </span>
-                              <div className="flex items-center gap-2">
+                              <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                                {!blueCanReveal && blueRes.submittedCount > 0 && (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300 text-[9px] font-black uppercase">
+                                    Hidden until {judgeCount}/{judgeCount}
+                                  </span>
+                                )}
                                 <span className="font-mono text-xs font-bold text-slate-700 tabular-nums">
                                   {blueRes.submittedCount}/{judgeCount} submitted
                                 </span>
@@ -11302,12 +11334,11 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
 
                             <div className={cn("grid gap-1", judgeCount === 3 ? "grid-cols-3" : judgeCount === 5 ? "grid-cols-5" : "grid-cols-7")}>
                               {Array.from({ length: judgeCount }, (_, idx) => idx + 1).map((jNum) => {
-                                const scoreDoc = blueScores.find((s) => s.judgeNumber === jNum);
-                                const isAccLow = blueRes.droppedAccuracyMinJudge === jNum;
-                                const isAccHigh = blueRes.droppedAccuracyMaxJudge === jNum;
-                                const isPresLow = blueRes.droppedPresentationMinJudge === jNum;
-                                const isPresHigh = blueRes.droppedPresentationMaxJudge === jNum;
-                                const tag = `j_b_${jNum}`;
+                                const scoreDoc = blueScores.find((s) => Number(s.judgeNumber) === jNum);
+                                const isAccLow = blueCanReveal && blueRes.droppedAccuracyMinJudge === jNum;
+                                const isAccHigh = blueCanReveal && blueRes.droppedAccuracyMaxJudge === jNum;
+                                const isPresLow = blueCanReveal && blueRes.droppedPresentationMinJudge === jNum;
+                                const isPresHigh = blueCanReveal && blueRes.droppedPresentationMaxJudge === jNum;
                                 return (
                                   <button
                                     key={jNum}
@@ -11321,7 +11352,11 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
                                         presentation: scoreDoc ? scoreDoc.presentation.toFixed(1) : '6.0',
                                       })
                                     }
-                                    title={`Click to edit Judge ${jNum} score for Blue`}
+                                    title={
+                                      scoreDoc && !blueCanReveal
+                                        ? `Judge ${jNum} entered (hidden until all ${judgeCount} judges enter) — click to edit`
+                                        : `Click to edit Judge ${jNum} score for Blue`
+                                    }
                                     className={cn(
                                       "p-1 rounded-xl border text-center transition-all cursor-pointer flex flex-col items-center justify-center min-h-[52px] hover:ring-2 hover:ring-blue-400",
                                       editingJudge?.side === 'blue' && editingJudge?.judgeNumber === jNum && editingJudge?.poomsaeNo === activePoomsae
@@ -11333,20 +11368,27 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
                                   >
                                     <span className="text-[9px] font-black uppercase">J{jNum}</span>
                                     {scoreDoc ? (
-                                      <>
-                                        <span className="font-mono text-xs font-black text-slate-900 tabular-nums">
-                                          {formatPoomsaeScore(scoreDoc.total)}
-                                        </span>
-                                        <span className="font-mono text-[8px] text-slate-500 tabular-nums">
-                                          <span className={cn((isAccLow || isAccHigh) && "line-through text-red-500 font-bold")}>
-                                            {scoreDoc.accuracy.toFixed(1)}
+                                      blueCanReveal ? (
+                                        <>
+                                          <span className="font-mono text-xs font-black text-slate-900 tabular-nums">
+                                            {formatPoomsaeScore(scoreDoc.total)}
                                           </span>
-                                          +
-                                          <span className={cn((isPresLow || isPresHigh) && "line-through text-red-500 font-bold")}>
-                                            {scoreDoc.presentation.toFixed(1)}
+                                          <span className="font-mono text-[8px] text-slate-500 tabular-nums">
+                                            <span className={cn((isAccLow || isAccHigh) && "line-through text-red-500 font-bold")}>
+                                              {scoreDoc.accuracy.toFixed(1)}
+                                            </span>
+                                            +
+                                            <span className={cn((isPresLow || isPresHigh) && "line-through text-red-500 font-bold")}>
+                                              {scoreDoc.presentation.toFixed(1)}
+                                            </span>
                                           </span>
+                                        </>
+                                      ) : (
+                                        <span className="flex flex-col items-center gap-0.5 text-emerald-700 mt-0.5">
+                                          <Check size={12} className="text-emerald-600" />
+                                          <span className="text-[8px] font-black uppercase leading-none">Sent</span>
                                         </span>
-                                      </>
+                                      )
                                     ) : (
                                       <span className="text-[9px] font-mono text-slate-400">--</span>
                                     )}
@@ -11410,10 +11452,19 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
                             )}
 
                             <div className="bg-slate-900 text-white rounded-xl p-2.5 flex items-center justify-between text-xs font-mono">
-                              <span>Acc {formatPoomsaeScore(blueRes.avgAccuracy)} + Pres {formatPoomsaeScore(blueRes.avgPresentation)}</span>
-                              <span className="text-amber-300 font-black text-sm">
-                                {blueRes.submittedCount > 0 ? formatPoomsaeScore(blueRes.totalScore) : '-.--'}
-                              </span>
+                              {blueCanReveal ? (
+                                <>
+                                  <span>Acc {formatPoomsaeScore(blueRes.avgAccuracy)} + Pres {formatPoomsaeScore(blueRes.avgPresentation)}</span>
+                                  <span className="text-amber-300 font-black text-sm">
+                                    {blueRes.submittedCount > 0 ? formatPoomsaeScore(blueRes.totalScore) : '-.--'}
+                                  </span>
+                                </>
+                              ) : (
+                                <>
+                                  <span className="text-amber-200">Waiting all judges ({blueRes.submittedCount}/{judgeCount})</span>
+                                  <span className="text-slate-400 font-black text-sm">-.--</span>
+                                </>
+                              )}
                             </div>
                           </div>
                         );
@@ -11423,13 +11474,19 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
                       {hasRedAthlete && (() => {
                         const redScores = boutJudgeScores.filter((s) => s.side === 'red' && s.poomsaeNo === activePoomsae);
                         const redRes = calculatePoomsaePanelScore(redScores, judgeCount);
+                        const redCanReveal = judgeRevealMode === 'one_by_one' || redRes.isComplete;
                         return (
                           <div className="bg-red-950/20 border-2 border-red-500/40 rounded-2xl p-3.5 space-y-3">
-                            <div className="flex items-center justify-between">
+                            <div className="flex items-center justify-between gap-2">
                               <span className="text-xs font-black uppercase text-[#ed1c24] flex items-center gap-1.5">
                                 Hong (Red) · P{activePoomsae}
                               </span>
-                              <div className="flex items-center gap-2">
+                              <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                                {!redCanReveal && redRes.submittedCount > 0 && (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300 text-[9px] font-black uppercase">
+                                    Hidden until {judgeCount}/{judgeCount}
+                                  </span>
+                                )}
                                 <span className="font-mono text-xs font-bold text-slate-700 tabular-nums">
                                   {redRes.submittedCount}/{judgeCount} submitted
                                 </span>
@@ -11447,12 +11504,11 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
 
                             <div className={cn("grid gap-1", judgeCount === 3 ? "grid-cols-3" : judgeCount === 5 ? "grid-cols-5" : "grid-cols-7")}>
                               {Array.from({ length: judgeCount }, (_, idx) => idx + 1).map((jNum) => {
-                                const scoreDoc = redScores.find((s) => s.judgeNumber === jNum);
-                                const isAccLow = redRes.droppedAccuracyMinJudge === jNum;
-                                const isAccHigh = redRes.droppedAccuracyMaxJudge === jNum;
-                                const isPresLow = redRes.droppedPresentationMinJudge === jNum;
-                                const isPresHigh = redRes.droppedPresentationMaxJudge === jNum;
-                                const tag = `j_r_${jNum}`;
+                                const scoreDoc = redScores.find((s) => Number(s.judgeNumber) === jNum);
+                                const isAccLow = redCanReveal && redRes.droppedAccuracyMinJudge === jNum;
+                                const isAccHigh = redCanReveal && redRes.droppedAccuracyMaxJudge === jNum;
+                                const isPresLow = redCanReveal && redRes.droppedPresentationMinJudge === jNum;
+                                const isPresHigh = redCanReveal && redRes.droppedPresentationMaxJudge === jNum;
                                 return (
                                   <button
                                     key={jNum}
@@ -11466,7 +11522,11 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
                                         presentation: scoreDoc ? scoreDoc.presentation.toFixed(1) : '6.0',
                                       })
                                     }
-                                    title={`Click to edit Judge ${jNum} score for Red`}
+                                    title={
+                                      scoreDoc && !redCanReveal
+                                        ? `Judge ${jNum} entered (hidden until all ${judgeCount} judges enter) — click to edit`
+                                        : `Click to edit Judge ${jNum} score for Red`
+                                    }
                                     className={cn(
                                       "p-1 rounded-xl border text-center transition-all cursor-pointer flex flex-col items-center justify-center min-h-[52px] hover:ring-2 hover:ring-red-400",
                                       editingJudge?.side === 'red' && editingJudge?.judgeNumber === jNum && editingJudge?.poomsaeNo === activePoomsae
@@ -11478,20 +11538,27 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
                                   >
                                     <span className="text-[9px] font-black uppercase">J{jNum}</span>
                                     {scoreDoc ? (
-                                      <>
-                                        <span className="font-mono text-xs font-black text-slate-900 tabular-nums">
-                                          {formatPoomsaeScore(scoreDoc.total)}
-                                        </span>
-                                        <span className="font-mono text-[8px] text-slate-500 tabular-nums">
-                                          <span className={cn((isAccLow || isAccHigh) && "line-through text-red-500 font-bold")}>
-                                            {scoreDoc.accuracy.toFixed(1)}
+                                      redCanReveal ? (
+                                        <>
+                                          <span className="font-mono text-xs font-black text-slate-900 tabular-nums">
+                                            {formatPoomsaeScore(scoreDoc.total)}
                                           </span>
-                                          +
-                                          <span className={cn((isPresLow || isPresHigh) && "line-through text-red-500 font-bold")}>
-                                            {scoreDoc.presentation.toFixed(1)}
+                                          <span className="font-mono text-[8px] text-slate-500 tabular-nums">
+                                            <span className={cn((isAccLow || isAccHigh) && "line-through text-red-500 font-bold")}>
+                                              {scoreDoc.accuracy.toFixed(1)}
+                                            </span>
+                                            +
+                                            <span className={cn((isPresLow || isPresHigh) && "line-through text-red-500 font-bold")}>
+                                              {scoreDoc.presentation.toFixed(1)}
+                                            </span>
                                           </span>
+                                        </>
+                                      ) : (
+                                        <span className="flex flex-col items-center gap-0.5 text-emerald-700 mt-0.5">
+                                          <Check size={12} className="text-emerald-600" />
+                                          <span className="text-[8px] font-black uppercase leading-none">Sent</span>
                                         </span>
-                                      </>
+                                      )
                                     ) : (
                                       <span className="text-[9px] font-mono text-slate-400">--</span>
                                     )}
@@ -11555,10 +11622,19 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
                             )}
 
                             <div className="bg-slate-900 text-white rounded-xl p-2.5 flex items-center justify-between text-xs font-mono">
-                              <span>Acc {formatPoomsaeScore(redRes.avgAccuracy)} + Pres {formatPoomsaeScore(redRes.avgPresentation)}</span>
-                              <span className="text-amber-300 font-black text-sm">
-                                {redRes.submittedCount > 0 ? formatPoomsaeScore(redRes.totalScore) : '-.--'}
-                              </span>
+                              {redCanReveal ? (
+                                <>
+                                  <span>Acc {formatPoomsaeScore(redRes.avgAccuracy)} + Pres {formatPoomsaeScore(redRes.avgPresentation)}</span>
+                                  <span className="text-amber-300 font-black text-sm">
+                                    {redRes.submittedCount > 0 ? formatPoomsaeScore(redRes.totalScore) : '-.--'}
+                                  </span>
+                                </>
+                              ) : (
+                                <>
+                                  <span className="text-amber-200">Waiting all judges ({redRes.submittedCount}/{judgeCount})</span>
+                                  <span className="text-slate-400 font-black text-sm">-.--</span>
+                                </>
+                              )}
                             </div>
                           </div>
                         );
@@ -11621,6 +11697,13 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
                           <div className="text-base sm:text-lg font-black text-white">
                             {blueFinal !== null ? formatPoomsaeScore(blueFinal) : '-.--'}
                           </div>
+                          {blueFinalDetails.accuracy !== null && blueFinalDetails.presentation !== null && (
+                            <div className="text-[10px] font-bold tabular-nums flex items-center justify-end gap-1.5">
+                              <span className="text-cyan-200">{formatPoomsaeScore(blueFinalDetails.accuracy)}</span>
+                              <span className="text-slate-500">/</span>
+                              <span className="text-amber-300">{formatPoomsaeScore(blueFinalDetails.presentation)}</span>
+                            </div>
+                          )}
                         </div>
                         {hasRedAthlete && (
                           <div>
@@ -11628,6 +11711,13 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
                             <div className="text-base sm:text-lg font-black text-white">
                               {redFinal !== null ? formatPoomsaeScore(redFinal) : '-.--'}
                             </div>
+                            {redFinalDetails.accuracy !== null && redFinalDetails.presentation !== null && (
+                              <div className="text-[10px] font-bold tabular-nums flex items-center justify-end gap-1.5">
+                                <span className="text-red-100">{formatPoomsaeScore(redFinalDetails.accuracy)}</span>
+                                <span className="text-slate-500">/</span>
+                                <span className="text-amber-300">{formatPoomsaeScore(redFinalDetails.presentation)}</span>
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>

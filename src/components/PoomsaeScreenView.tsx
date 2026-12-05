@@ -977,11 +977,30 @@ export const PoomsaeScreenView: React.FC<PoomsaeScreenViewProps> = ({
                         ? formatPoomsaeScore(blueScoreSummary.finalTotal)
                         : '-.--'}
                     </span>
+                    {blueScoreSummary?.finalAccuracy !== null &&
+                      blueScoreSummary?.finalAccuracy !== undefined &&
+                      blueScoreSummary?.finalPresentation !== null &&
+                      blueScoreSummary?.finalPresentation !== undefined && (
+                        <div className="mt-1.5 pt-1.5 border-t border-cyan-300/30 w-4/5 max-w-[260px] flex items-center justify-center gap-4 sm:gap-7 font-mono font-black tabular-nums">
+                          <div className="flex items-baseline gap-1 text-cyan-200">
+                            <span className="text-[10px] sm:text-xs uppercase tracking-wider opacity-75 font-bold">Acc</span>
+                            <span className="text-base sm:text-xl md:text-2xl">
+                              {formatPoomsaeScore(blueScoreSummary.finalAccuracy)}
+                            </span>
+                          </div>
+                          <div className="flex items-baseline gap-1 text-amber-300">
+                            <span className="text-[10px] sm:text-xs uppercase tracking-wider opacity-80 font-bold">Pres</span>
+                            <span className="text-base sm:text-xl md:text-2xl">
+                              {formatPoomsaeScore(blueScoreSummary.finalPresentation)}
+                            </span>
+                          </div>
+                        </div>
+                      )}
                     {blueScoreSummary?.p1Total !== null &&
                       blueScoreSummary?.p1Total !== undefined &&
                       blueScoreSummary?.p2Total !== null &&
                       blueScoreSummary?.p2Total !== undefined && (
-                        <div className="mt-1.5 flex items-center gap-2.5 text-xs sm:text-sm md:text-base font-mono font-bold text-cyan-200/90 tabular-nums">
+                        <div className="mt-1 flex items-center gap-2.5 text-xs sm:text-sm md:text-base font-mono font-bold text-cyan-200/90 tabular-nums">
                           <span>P1: {formatPoomsaeScore(blueScoreSummary.p1Total)}</span>
                           <span aria-hidden="true">·</span>
                           <span>P2: {formatPoomsaeScore(blueScoreSummary.p2Total)}</span>
@@ -1156,11 +1175,30 @@ export const PoomsaeScreenView: React.FC<PoomsaeScreenViewProps> = ({
                           ? formatPoomsaeScore(redScoreSummary.finalTotal)
                           : '-.--'}
                       </span>
+                      {redScoreSummary?.finalAccuracy !== null &&
+                        redScoreSummary?.finalAccuracy !== undefined &&
+                        redScoreSummary?.finalPresentation !== null &&
+                        redScoreSummary?.finalPresentation !== undefined && (
+                          <div className="mt-1.5 pt-1.5 border-t border-red-300/30 w-4/5 max-w-[260px] flex items-center justify-center gap-4 sm:gap-7 font-mono font-black tabular-nums">
+                            <div className="flex items-baseline gap-1 text-red-100">
+                              <span className="text-[10px] sm:text-xs uppercase tracking-wider opacity-75 font-bold">Acc</span>
+                              <span className="text-base sm:text-xl md:text-2xl">
+                                {formatPoomsaeScore(redScoreSummary.finalAccuracy)}
+                              </span>
+                            </div>
+                            <div className="flex items-baseline gap-1 text-amber-300">
+                              <span className="text-[10px] sm:text-xs uppercase tracking-wider opacity-80 font-bold">Pres</span>
+                              <span className="text-base sm:text-xl md:text-2xl">
+                                {formatPoomsaeScore(redScoreSummary.finalPresentation)}
+                              </span>
+                            </div>
+                          </div>
+                        )}
                       {redScoreSummary?.p1Total !== null &&
                         redScoreSummary?.p1Total !== undefined &&
                         redScoreSummary?.p2Total !== null &&
                         redScoreSummary?.p2Total !== undefined && (
-                          <div className="mt-1.5 flex items-center gap-2.5 text-xs sm:text-sm md:text-base font-mono font-bold text-red-200/90 tabular-nums">
+                          <div className="mt-1 flex items-center gap-2.5 text-xs sm:text-sm md:text-base font-mono font-bold text-red-200/90 tabular-nums">
                             <span>P1: {formatPoomsaeScore(redScoreSummary.p1Total)}</span>
                             <span aria-hidden="true">·</span>
                             <span>P2: {formatPoomsaeScore(redScoreSummary.p2Total)}</span>

@@ -70,9 +70,18 @@ export function calculatePoomsaePanelScore(
   judgeScores: PoomsaeJudgeScore[],
   judgeCount: 3 | 5 | 7
 ): PoomsaePanelScoreResult {
-  const activeScores = judgeScores
-    .filter((s) => s.judgeNumber >= 1 && s.judgeNumber <= judgeCount)
-    .sort((a, b) => a.judgeNumber - b.judgeNumber);
+  const byJudge = new Map<number, PoomsaeJudgeScore>();
+  for (const s of judgeScores) {
+    const jNum = Number(s.judgeNumber);
+    if (!Number.isInteger(jNum) || jNum < 1 || jNum > judgeCount) continue;
+    const prev = byJudge.get(jNum);
+    if (!prev || (s.submittedAt || 0) >= (prev.submittedAt || 0)) {
+      byJudge.set(jNum, { ...s, judgeNumber: jNum });
+    }
+  }
+  const activeScores = Array.from(byJudge.values()).sort(
+    (a, b) => a.judgeNumber - b.judgeNumber
+  );
 
   const submittedCount = activeScores.length;
   const isComplete = submittedCount >= judgeCount;

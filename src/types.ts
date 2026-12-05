@@ -201,6 +201,8 @@ export interface PoomsaeSideScoreSummary {
   p1Total: number | null;
   p2Total: number | null;
   finalTotal: number | null;
+  finalAccuracy?: number | null;
+  finalPresentation?: number | null;
   p1Complete: boolean;
   p2Complete: boolean;
   judgeCount?: 3 | 5 | 7;
