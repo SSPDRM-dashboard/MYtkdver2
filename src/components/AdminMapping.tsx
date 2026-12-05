@@ -516,13 +516,13 @@ export function AdminMapping({
                         <div className="w-6 h-6 bg-slate-100 rounded flex items-center justify-center text-[10px] font-black text-slate-500">
                           #
                         </div>
-                        <span className="text-sm font-black text-slate-900">{formatBoutNumber(0, m.sourceBout, boutNumberingMode)}</span>
+                        <span className="text-sm font-black text-slate-900">{formatBoutNumber((m as any).ring || 1, m.sourceBout, boutNumberingMode)}</span>
                       </div>
                     </td>
                     <td className="px-6 py-4">
                       <div className="flex items-center gap-2">
                         <ArrowRight size={14} className="text-slate-300" />
-                        <span className="text-sm font-black text-slate-900">{formatBoutNumber(0, m.nextBout, boutNumberingMode)}</span>
+                        <span className="text-sm font-black text-slate-900">{formatBoutNumber((m as any).ring || 1, m.nextBout, boutNumberingMode)}</span>
                       </div>
                     </td>
                     <td className="px-6 py-4">

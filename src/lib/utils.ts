@@ -256,23 +256,23 @@ export function extractWinnerOfBout(nameStr: string | null | undefined): string 
   let s = nameStr.trim().toUpperCase();
   
   // Normalize variations of WINNER OF BOUT / WINNER OF MATCH / WINNER BOUT / WINNER
-  s = s.replace(/\b(?:WINNER|WINN|WINNR)\s+(?:OF\s+)?(?:BOUT\s+|MATCH\s+)?/i, 'WINNER OF ');
+  s = s.replace(/\b(?:WINNER|WINN|WINNR)\s*(?:OF\s*)?(?::\s*)?(?:BOUT\s+|MATCH\s+)?#?/i, 'WINNER OF ');
   
   // Clean letter 'O' vs number '0' typos inside alphabetic ring prefix of a bout code (e.g., "C O1" -> "C01", "CO1" -> "C01")
-  s = s.replace(/([A-H])\s*O\s*(\d+)/g, '$10$2');
+  s = s.replace(/([A-L])\s*O\s*(\d+)/g, '$10$2');
   
   // Clean spaced bout numbers (e.g., "C 01" -> "C01")
-  s = s.replace(/([A-H])\s*(\d+)/g, '$1$2');
+  s = s.replace(/([A-L])\s*(\d+)/g, '$1$2');
 
   // Remove space between digits and a trailing suffix alphabet, e.g., "F22 B" -> "F22B", "22 b" -> "22B"
   s = s.replace(/(\d+)\s*([A-Z]+)\b/g, '$1$2');
 
   // Perform extracting match
-  const matchOf = s.match(/WINNER OF\s*([\w-]+)/i);
+  const matchOf = s.match(/WINNER OF\s*#?([\w-]+)/i);
   if (matchOf && matchOf[1]) {
     let extracted = matchOf[1].trim();
     // Normalize "O" to "0" one more time inside extracted bout
-    if (/^[A-H]O+\d+$/.test(extracted)) {
+    if (/^[A-L]O+\d+/.test(extracted)) {
       extracted = extracted.charAt(0) + extracted.substring(1).replace(/O/g, '0');
     }
     return extracted;

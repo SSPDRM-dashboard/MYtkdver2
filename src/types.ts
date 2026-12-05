@@ -16,6 +16,7 @@ export interface BoutMapping {
   sourceBout: string;
   nextBout: string;
   slot: 'Chung' | 'Hong';
+  ring?: number;
 }
 
 export interface MatchData {
@@ -28,6 +29,7 @@ export interface MatchData {
   red_club: string;
   category: string;
   privacy_mode: boolean;
+  is_poomsae_solo?: boolean;
   eventId?: string | null;
   blue_inspected?: boolean;
   red_inspected?: boolean;
@@ -177,6 +179,7 @@ export interface PoomsaeJudgeScore {
 export interface RingPoomsaeScoringTarget {
   ringNumber: number;
   judgeCount: 3 | 5 | 7;
+  poomsaeCount?: 1 | 2;
   activeSide: 'blue' | 'red';
   activePoomsae: 1 | 2;
   showFinalScoreOnScreen: boolean;
@@ -205,6 +208,7 @@ export interface PoomsaeSideScoreSummary {
   finalPresentation?: number | null;
   p1Complete: boolean;
   p2Complete: boolean;
+  poomsaeCount?: 1 | 2;
   judgeCount?: 3 | 5 | 7;
   activePoomsaeNo?: 1 | 2;
   judgeBreakdown?: PoomsaeJudgeBreakdownItem[];

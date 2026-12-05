@@ -37,7 +37,7 @@ export function SearchWinner({
   poomsaeJudgeCount = 5,
 }: SearchWinnerProps) {
   const [searchQuery, setSearchQuery] = useState('');
-  const [searchCriteria, setSearchCriteria] = useState<SearchCriteria>('name');
+  const [searchCriteria, setSearchCriteria] = useState<SearchCriteria>('all');
   const [results, setResults] = useState<MatchHistoryItem[]>([]);
   const [selectedMatchId, setSelectedMatchId] = useState<string | null>(null);
   const [hasSearched, setHasSearched] = useState(false);
@@ -63,7 +63,7 @@ export function SearchWinner({
       const hasP2 = p2.submittedCount > 0;
       if (!hasP1 && !hasP2) return null;
       const finalScore = hasP1 && hasP2
-        ? round2((p1.totalScore + p2.totalScore) / 2)
+        ? round2(p1.totalScore + p2.totalScore)
         : hasP1
           ? p1.totalScore
           : p2.totalScore;
@@ -84,8 +84,8 @@ export function SearchWinner({
         p2Score: hasP2 ? p2.totalScore : null,
         p1Judges: hasP1 ? buildJudgeList(p1Raw) : [],
         p2Judges: hasP2 ? buildJudgeList(p2Raw) : [],
-        acc: hasP1 && hasP2 ? round2((p1.avgAccuracy + p2.avgAccuracy) / 2) : (hasP1 ? p1.avgAccuracy : p2.avgAccuracy),
-        pres: hasP1 && hasP2 ? round2((p1.avgPresentation + p2.avgPresentation) / 2) : (hasP1 ? p1.avgPresentation : p2.avgPresentation),
+        acc: hasP1 && hasP2 ? round2(p1.avgAccuracy + p2.avgAccuracy) : (hasP1 ? p1.avgAccuracy : p2.avgAccuracy),
+        pres: hasP1 && hasP2 ? round2(p1.avgPresentation + p2.avgPresentation) : (hasP1 ? p1.avgPresentation : p2.avgPresentation),
       };
     };
 
@@ -234,6 +234,19 @@ export function SearchWinner({
           <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl border border-slate-200/80">
             <button
               type="button"
+              onClick={() => handleCriteriaChange('all')}
+              className={cn(
+                "px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5",
+                searchCriteria === 'all'
+                  ? "bg-white text-blue-600 shadow-2xs border border-slate-200"
+                  : "text-slate-600 hover:text-slate-900"
+              )}
+            >
+              <Sparkles size={13} />
+              <span>All Fields</span>
+            </button>
+            <button
+              type="button"
               onClick={() => handleCriteriaChange('name')}
               className={cn(
                 "px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5",
@@ -257,19 +270,6 @@ export function SearchWinner({
             >
               <Hash size={13} />
               <span>By Match No</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => handleCriteriaChange('all')}
-              className={cn(
-                "px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5",
-                searchCriteria === 'all'
-                  ? "bg-white text-blue-600 shadow-2xs border border-slate-200"
-                  : "text-slate-600 hover:text-slate-900"
-              )}
-            >
-              <Sparkles size={13} />
-              <span>All Fields</span>
             </button>
           </div>
         </div>

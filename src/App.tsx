@@ -1185,7 +1185,22 @@ export default function App() {
         const isPlaceholderOrEmpty = (name: string | null | undefined) => {
           if (!name) return true;
           const u = name.trim().toUpperCase();
-          return u === '' || u === '-' || u === '---' || u.startsWith('WINNER OF ') || cleanPlaceholder(name) === '---';
+          return (
+            u === '' ||
+            u === '-' ||
+            u === '---' ||
+            u === 'WINNER' ||
+            u === 'TBD' ||
+            u.startsWith('WINNER OF ') ||
+            Boolean(extractWinnerOfBout(name)) ||
+            cleanPlaceholder(name) === '---'
+          );
+        };
+
+        const isPlaceholderClub = (club: string | null | undefined) => {
+          if (!club) return true;
+          const u = club.trim().toUpperCase();
+          return !u || u === '-' || u === '---' || u === 'CLUB A' || u === 'CLUB B' || /^(?:BLUE|RED)\s*CLUB[A-Z0-9]*$/i.test(u);
         };
 
         // 1. Try to fulfill "WINNER OF X" placeholders using matchHistory
@@ -1221,6 +1236,7 @@ export default function App() {
           if (historyMatch && historyMatch.winner && historyMatch.winner !== '-' && historyMatch.winner.trim() !== '') {
             bout.blue_name = historyMatch.winner.toUpperCase();
             if (historyMatch.winnerClub) bout.blue_club = historyMatch.winnerClub.toUpperCase();
+            else if (isPlaceholderClub(bout.blue_club)) bout.blue_club = '';
             updated = true;
           }
         }
@@ -1257,6 +1273,7 @@ export default function App() {
           if (historyMatch && historyMatch.winner && historyMatch.winner !== '-' && historyMatch.winner.trim() !== '') {
             bout.red_name = historyMatch.winner.toUpperCase();
             if (historyMatch.winnerClub) bout.red_club = historyMatch.winnerClub.toUpperCase();
+            else if (isPlaceholderClub(bout.red_club)) bout.red_club = '';
             updated = true;
           }
         }
@@ -1774,6 +1791,7 @@ export default function App() {
   const [ringControllerModes, setRingControllerModes] = useSyncedState<Record<number, 'kyorugi' | 'poomsae'>>('tkd_ring_controller_modes', {});
   const [ringPoomsaeSelections, setRingPoomsaeSelections] = useSyncedState<Record<number, RingPoomsaeSelection>>('tkd_ring_poomsae_selection', {});
   const [poomsaeJudgeCount, setPoomsaeJudgeCount] = useSyncedState<3 | 5 | 7>('tkd_poomsae_judge_count', 5);
+  const [poomsaeScoringCount, setPoomsaeScoringCount] = useSyncedState<1 | 2>('tkd_poomsae_scoring_count', 2);
   const [showPoomsaeJudgeBreakdown, setShowPoomsaeJudgeBreakdown] = useSyncedState<boolean>('tkd_show_poomsae_judge_breakdown', true);
   const [poomsaeJudgeRevealMode, setPoomsaeJudgeRevealMode] = useSyncedState<'one_by_one' | 'all_submitted'>('tkd_poomsae_judge_reveal_mode', 'one_by_one');
   const [ringPoomsaeTargets, setRingPoomsaeTargets] = useSyncedState<Record<number, RingPoomsaeScoringTarget>>('tkd_ring_poomsae_targets', {});
@@ -2118,11 +2136,21 @@ export default function App() {
     setRingPoomsaeTargets((prev) => {
       const existing = prev?.[ringNumber];
       const sameBout = !existing?.boutKey || existing.boutKey === 'idle' || existing.boutKey === boutKey;
+      const resolvedPoomsaeCount: 1 | 2 =
+        patch.poomsaeCount ??
+        existing?.poomsaeCount ??
+        poomsaeScoringCount ??
+        2;
+      const resolvedActivePoomsae: 1 | 2 =
+        resolvedPoomsaeCount === 1
+          ? 1
+          : (patch.activePoomsae ?? (sameBout ? existing?.activePoomsae : undefined) ?? 1);
       const nextForRing: RingPoomsaeScoringTarget = {
         ringNumber,
         judgeCount: patch.judgeCount ?? (sameBout ? existing?.judgeCount : undefined) ?? poomsaeJudgeCount ?? 5,
+        poomsaeCount: resolvedPoomsaeCount,
         activeSide: patch.activeSide ?? (sameBout ? existing?.activeSide : undefined) ?? 'blue',
-        activePoomsae: patch.activePoomsae ?? (sameBout ? existing?.activePoomsae : undefined) ?? 1,
+        activePoomsae: resolvedActivePoomsae,
         showFinalScoreOnScreen:
           patch.showFinalScoreOnScreen !== undefined
             ? patch.showFinalScoreOnScreen
@@ -2220,6 +2248,8 @@ export default function App() {
     }
 
     const panelSize: 3 | 5 | 7 = (targetMatches ? target?.judgeCount : undefined) || poomsaeJudgeCount || 5;
+    const poomsaeCount: 1 | 2 =
+      target?.poomsaeCount ?? poomsaeScoringCount ?? 2;
     const clearedAt = targetMatches && target?.clearedAt ? target.clearedAt : 0;
 
     const matchingBoutScores = poomsaeJudgeScores.filter((s) => {
@@ -2235,30 +2265,38 @@ export default function App() {
     const computeForSide = (side: 'blue' | 'red'): PoomsaeSideScoreSummary => {
       const sideScores = matchingBoutScores.filter((s) => s.side === side);
       const p1Scores = sideScores.filter((s) => s.poomsaeNo === 1);
-      const p2Scores = sideScores.filter((s) => s.poomsaeNo === 2);
+      const p2Scores = poomsaeCount === 2 ? sideScores.filter((s) => s.poomsaeNo === 2) : [];
       const p1Res = calculatePoomsaePanelScore(p1Scores, panelSize);
       const p2Res = calculatePoomsaePanelScore(p2Scores, panelSize);
       const p1Total = p1Res.isComplete ? p1Res.totalScore : null;
-      const p2Total = p2Res.isComplete ? p2Res.totalScore : null;
+      const p2Total = poomsaeCount === 2 && p2Res.isComplete ? p2Res.totalScore : null;
       let finalTotal: number | null = null;
       let finalAccuracy: number | null = null;
       let finalPresentation: number | null = null;
-      if (p1Total !== null && p2Total !== null) {
-        finalTotal = round2((p1Total + p2Total) / 2);
-        finalAccuracy = round2((p1Res.avgAccuracy + p2Res.avgAccuracy) / 2);
-        finalPresentation = round2((p1Res.avgPresentation + p2Res.avgPresentation) / 2);
-      } else if (p1Total !== null) {
-        finalTotal = p1Total;
-        finalAccuracy = p1Res.avgAccuracy;
-        finalPresentation = p1Res.avgPresentation;
-      } else if (p2Total !== null) {
-        finalTotal = p2Total;
-        finalAccuracy = p2Res.avgAccuracy;
-        finalPresentation = p2Res.avgPresentation;
+      if (poomsaeCount === 1) {
+        if (p1Total !== null) {
+          finalTotal = p1Total;
+          finalAccuracy = p1Res.avgAccuracy;
+          finalPresentation = p1Res.avgPresentation;
+        }
+      } else {
+        if (p1Total !== null && p2Total !== null) {
+          finalTotal = round2(p1Total + p2Total);
+          finalAccuracy = round2(p1Res.avgAccuracy + p2Res.avgAccuracy);
+          finalPresentation = round2(p1Res.avgPresentation + p2Res.avgPresentation);
+        } else if (p1Total !== null) {
+          finalTotal = p1Total;
+          finalAccuracy = p1Res.avgAccuracy;
+          finalPresentation = p1Res.avgPresentation;
+        } else if (p2Total !== null) {
+          finalTotal = p2Total;
+          finalAccuracy = p2Res.avgAccuracy;
+          finalPresentation = p2Res.avgPresentation;
+        }
       }
 
-      let activePoomsaeNo: 1 | 2 = p2Res.submittedCount > 0 ? 2 : 1;
-      if (targetMatches && target?.activePoomsae) {
+      let activePoomsaeNo: 1 | 2 = poomsaeCount === 1 ? 1 : (p2Res.submittedCount > 0 ? 2 : 1);
+      if (poomsaeCount === 2 && targetMatches && target?.activePoomsae) {
         if (target.activeSide === side) {
           activePoomsaeNo = target.activePoomsae;
         } else if (target.activePoomsae === 2 && (p2Res.submittedCount > 0 || p1Res.submittedCount === 0)) {
@@ -2315,7 +2353,8 @@ export default function App() {
         finalAccuracy,
         finalPresentation,
         p1Complete: p1Res.isComplete,
-        p2Complete: p2Res.isComplete,
+        p2Complete: poomsaeCount === 2 ? p2Res.isComplete : false,
+        poomsaeCount,
         judgeCount: panelSize,
         activePoomsaeNo,
         judgeBreakdown,
@@ -3847,90 +3886,114 @@ export default function App() {
 
 
   useEffect(() => {
-    // Advancement logic: Pull winners to next bouts based on mappings
+    // Advancement logic: Pull winners to next bouts based on mappings and "WINNER OF ..." placeholders
     if (!currentEventId) {
       return;
     }
 
-    const normalizeStr = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '').trim();
+    const normalizeStr = (s?: string | null) => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '').trim();
+    const isWildcardCat = (cat?: string | null) => {
+      const n = normalizeStr(cat);
+      return !n || n === 'autoextracted' || n === 'autoextractedfromfile';
+    };
+    const isPlaceholderClubStr = (club?: string | null) => {
+      if (!club) return true;
+      const u = club.trim().toUpperCase();
+      return !u || u === '-' || u === '---' || u === 'CLUB A' || u === 'CLUB B' || /^(?:BLUE|RED)\s*CLUB[A-Z0-9]*$/i.test(u);
+    };
 
     // Group mappings by target bout to handle both slots
-    const targetBouts = new Map<string, { category: string, bout: string, blue?: string, red?: string, blueClub?: string, redClub?: string }>();
+    const targetBouts = new Map<string, { category: string, bout: string, ring?: number, blue?: string, red?: string, blueClub?: string, redClub?: string }>();
 
-    mappings.forEach(mapping => {
-      // Prioritize matching by category if available, otherwise fallback
-      let match = matchHistory.find(h => {
-        const boutsMatch = isBoutMatch(h.bout, mapping.sourceBout);
-        const eventIdMatch = h.eventId === currentEventId;
-        const catMatch = mapping.categoryName && 
-                         mapping.categoryName !== "Auto-Extracted" && 
-                         mapping.categoryName !== "Auto-Extracted from File" && 
-                         normalizeStr(h.category) === normalizeStr(mapping.categoryName);
-        return boutsMatch && eventIdMatch && catMatch;
-      });
+    const eventMappings = mappings.filter(m => !m.eventId || m.eventId === currentEventId);
 
+    eventMappings.forEach(mapping => {
+      const mappingRing = (mapping as any).ring ? Number((mapping as any).ring) : undefined;
+      const mappingIsWildcard = isWildcardCat(mapping.categoryName);
+
+      // 1. Exact category + event match
+      let match = !mappingIsWildcard
+        ? matchHistory.find(h =>
+            isBoutMatch(h.bout, mapping.sourceBout) &&
+            h.eventId === currentEventId &&
+            normalizeStr(h.category) === normalizeStr(mapping.categoryName)
+          )
+        : undefined;
+
+      // 2. Wildcard category or ring match
       if (!match) {
         match = matchHistory.find(h => {
           const boutsMatch = isBoutMatch(h.bout, mapping.sourceBout);
           const eventIdMatch = h.eventId === currentEventId;
-          const catMatch = !mapping.categoryName || 
-                           mapping.categoryName === "Auto-Extracted" || 
-                           mapping.categoryName === "Auto-Extracted from File" || 
-                           normalizeStr(h.category) === normalizeStr(mapping.categoryName);
-          return boutsMatch && eventIdMatch && catMatch;
+          const catMatch = mappingIsWildcard || isWildcardCat(h.category) || normalizeStr(h.category) === normalizeStr(mapping.categoryName);
+          const ringMatch = !mappingRing || !h.ring || Number(h.ring) === mappingRing;
+          return boutsMatch && eventIdMatch && (catMatch || ringMatch);
         });
       }
 
-      if (match) {
-        // Use normalized bout number as the key to group mappings for the same target match
-        const key = normalizeBoutNumber(mapping.nextBout);
+      // 3. Unique completed bout fallback for this event
+      if (!match) {
+        const candidates = matchHistory.filter(h =>
+          isBoutMatch(h.bout, mapping.sourceBout) &&
+          h.eventId === currentEventId &&
+          h.winner && h.winner !== '-' && h.winner.trim() !== ''
+        );
+        if (candidates.length === 1) {
+          match = candidates[0];
+        }
+      }
+
+      const key = normalizeBoutNumber(mapping.nextBout);
+      if (match && match.winner && match.winner !== '-' && match.winner.trim() !== '') {
         if (!targetBouts.has(key)) {
-          targetBouts.set(key, { category: mapping.categoryName, bout: mapping.nextBout });
+          targetBouts.set(key, {
+            category: !mappingIsWildcard ? mapping.categoryName : (match.category || ''),
+            bout: mapping.nextBout,
+            ring: mappingRing || match.ring
+          });
         }
         const target = targetBouts.get(key)!;
+        if (mappingRing && !target.ring) target.ring = mappingRing;
+
         const rawWinnerUpper = String(match.winner || '').trim().toUpperCase();
         const isNoWinner = ['NO WINNER', 'DOUBLE NO-SHOW', 'NO CONTEST'].includes(rawWinnerUpper);
-        if (mapping.slot === 'Chung') {
+        const normalizedSlot = (mapping.slot || '').toLowerCase();
+        if (normalizedSlot.includes('chung') || normalizedSlot.includes('blue')) {
           target.blue = isNoWinner ? 'BYE' : match.winner;
           target.blueClub = isNoWinner ? '' : (match.winnerClub || '').toUpperCase();
-        }
-        if (mapping.slot === 'Hong') {
+        } else if (normalizedSlot.includes('hong') || normalizedSlot.includes('red')) {
           target.red = isNoWinner ? 'BYE' : match.winner;
           target.redClub = isNoWinner ? '' : (match.winnerClub || '').toUpperCase();
         }
         
-        // If the mapping has a real category, use it instead of "Auto-Extracted"
-        if (mapping.categoryName && mapping.categoryName !== "Auto-Extracted") {
+        if (!mappingIsWildcard) {
           target.category = mapping.categoryName;
         }
       } else {
-        // No match found in history yet! Ensure the placeholder is presented so we don't display older, buggy, or leaked winner data.
-        const key = normalizeBoutNumber(mapping.nextBout);
         if (!targetBouts.has(key)) {
-          // Resolve category
           let mCat = mapping.categoryName;
-          if (!mCat || mCat === "Auto-Extracted" || mCat === "Auto-Extracted from File") {
-            const queueMatch = boutQueue.find(b => isBoutMatch(b.data.bout, mapping.nextBout)) ||
-                               rings.flatMap(r => [r.currentBout, r.onDeck, r.inTheHole]).find(b => b && isBoutMatch(b.bout, mapping.nextBout));
-            if (queueMatch) {
-              mCat = queueMatch.category || queueMatch.data?.category || '';
-            }
+          let mRing = mappingRing;
+          const queueOrRingMatch =
+            boutQueue.find(b => b.data.eventId === currentEventId && isBoutMatch(b.data.bout, mapping.nextBout))?.data ||
+            rings.flatMap(r => [r.currentBout, r.onDeck, r.inTheHole]).find(b => b && b.eventId === currentEventId && isBoutMatch(b.bout, mapping.nextBout));
+          if (queueOrRingMatch) {
+            if (isWildcardCat(mCat)) mCat = queueOrRingMatch.category || '';
+            if (!mRing && queueOrRingMatch.ring) mRing = Number(queueOrRingMatch.ring);
           }
-          targetBouts.set(key, { category: mCat || '', bout: mapping.nextBout });
+          targetBouts.set(key, { category: mCat || '', bout: mapping.nextBout, ring: mRing });
         }
         const target = targetBouts.get(key)!;
         
-        // Construct standard placeholder string (e.g. "WINNER OF F22B")
-        const ringNo = parseRingNumber(mapping.sourceBout);
-        const placeholderStr = `WINNER OF ${formatBoutNumber(ringNo, mapping.sourceBout)}`;
+        const ringNo = target.ring || parseRingNumber(mapping.sourceBout);
+        const placeholderStr = `WINNER OF ${formatBoutNumber(ringNo, mapping.sourceBout, boutNumberingMode)}`;
+        const normalizedSlot = (mapping.slot || '').toLowerCase();
         
-        if (mapping.slot === 'Chung') {
+        if (normalizedSlot.includes('chung') || normalizedSlot.includes('blue')) {
           if (!target.blue) {
             target.blue = placeholderStr;
             target.blueClub = '';
           }
-        }
-        if (mapping.slot === 'Hong') {
+        } else if (normalizedSlot.includes('hong') || normalizedSlot.includes('red')) {
           if (!target.red) {
             target.red = placeholderStr;
             target.redClub = '';
@@ -3941,20 +4004,17 @@ export default function App() {
 
     // FALLBACK: Auto-detect "WINNER OF X" phrasing in matches and pull from match history
     const applyFallbackWinner = (boutData: MatchData | null | undefined) => {
-      if (!boutData) return;
+      if (!boutData || (boutData.eventId && boutData.eventId !== currentEventId)) return;
       const checkWinnerStr = (nameStr: string, slot: 'blue' | 'red') => {
         if (!nameStr) return;
         const sourceBoutStr = extractWinnerOfBout(nameStr);
         if (sourceBoutStr) {
-          // 1. Prioritize match in the exact SAME ring and category
           let historyMatch = matchHistory.find(h => 
             isBoutMatch(h.bout, sourceBoutStr) && 
             h.eventId === currentEventId &&
             h.ring === boutData.ring &&
             normalizeStr(h.category) === normalizeStr(boutData.category)
           );
-          
-          // 2. Cross-ring match with SAME category
           if (!historyMatch) {
             historyMatch = matchHistory.find(h => 
               isBoutMatch(h.bout, sourceBoutStr) && 
@@ -3962,8 +4022,6 @@ export default function App() {
               normalizeStr(h.category) === normalizeStr(boutData.category)
             );
           }
-          
-          // 3. Fallback: ignore category, prioritizing same ring
           if (!historyMatch) {
             historyMatch = matchHistory.find(h => 
               isBoutMatch(h.bout, sourceBoutStr) && 
@@ -3971,8 +4029,6 @@ export default function App() {
               h.ring === boutData.ring
             );
           }
-
-          // 4. Last fallback: any ring, any category
           if (!historyMatch) {
             historyMatch = matchHistory.find(h => 
               isBoutMatch(h.bout, sourceBoutStr) && 
@@ -3985,21 +4041,18 @@ export default function App() {
             const isNoWinner = ['NO WINNER', 'DOUBLE NO-SHOW', 'NO CONTEST'].includes(rawWinnerUpper);
             const propagatedName = isNoWinner ? 'BYE' : rawWinnerUpper;
             const propagatedClub = isNoWinner ? '' : (historyMatch.winnerClub ? historyMatch.winnerClub.toUpperCase() : '');
-            console.log(`Fallback detected: Match ${boutData.bout} (${slot}) needs WINNER OF ${sourceBoutStr}. Found winner: ${historyMatch.winner}`);
             const key = normalizeBoutNumber(boutData.bout);
             if (!targetBouts.has(key)) {
-              targetBouts.set(key, { category: boutData.category, bout: String(boutData.bout) });
+              targetBouts.set(key, { category: boutData.category, bout: String(boutData.bout), ring: boutData.ring });
             }
             const target = targetBouts.get(key)!;
-            if (slot === 'blue' && (!target.blue || target.blue === 'WINNER' || target.blue.includes('WINNER OF'))) {
+            if (slot === 'blue' && (!target.blue || target.blue === 'WINNER' || Boolean(extractWinnerOfBout(target.blue)))) {
               target.blue = propagatedName;
               target.blueClub = propagatedClub;
-            } else if (slot === 'red' && (!target.red || target.red === 'WINNER' || target.red.includes('WINNER OF'))) {
+            } else if (slot === 'red' && (!target.red || target.red === 'WINNER' || Boolean(extractWinnerOfBout(target.red)))) {
               target.red = propagatedName;
               target.redClub = propagatedClub;
             }
-          } else {
-            console.log(`Fallback checked: Match ${boutData.bout} (${slot}) needs WINNER OF ${sourceBoutStr}, but no valid winner found in history.`);
           }
         }
       };
@@ -4030,35 +4083,32 @@ export default function App() {
         const normNext = next.trim().toUpperCase();
         if (normCurrent === normNext) return false;
 
-        const currentIsRealName = normCurrent !== '' && 
-          normCurrent !== '-' && 
-          normCurrent !== '---' && 
-          !normCurrent.startsWith('WINNER OF ') && 
-          cleanPlaceholder(current) !== '---';
-        const nextIsRealName = normNext !== '' && 
-          normNext !== '-' && 
-          normNext !== '---' && 
-          !normNext.startsWith('WINNER OF ') && 
-          cleanPlaceholder(next) !== '---';
+        const currentIsPlaceholder =
+          normCurrent === '' ||
+          normCurrent === '-' ||
+          normCurrent === '---' ||
+          normCurrent === 'WINNER' ||
+          normCurrent === 'TBD' ||
+          normCurrent.startsWith('WINNER OF ') ||
+          Boolean(extractWinnerOfBout(current)) ||
+          cleanPlaceholder(current) === '---';
 
         // If current is already a real name, DO NOT overwrite it.
-        // This preserves manual edits directly made in the UI or Google Sheets
-        // and prevents subsequent bracket logic from quietly reverting intentional corrections.
-        if (currentIsRealName) {
+        if (!currentIsPlaceholder) {
           return false;
         }
 
         return true;
       };
 
-      // Check rings
+      // Check rings (scoped to currentEventId)
       updatedRings = updatedRings.map(ring => {
         let ringDocChanged = false;
         const updateBout = (bout: MatchData | null) => {
-          if (bout && isBoutMatch(bout.bout, targetBoutStr)) {
+          if (bout && (!bout.eventId || bout.eventId === currentEventId) && isBoutMatch(bout.bout, targetBoutStr)) {
             found = true;
             if (bout.isManuallyEdited) {
-              const hasPlaceholder = /WINNER(?: OF)?\s+/i.test(bout.blue_name || '') || /WINNER(?: OF)?\s+/i.test(bout.red_name || '');
+              const hasPlaceholder = Boolean(extractWinnerOfBout(bout.blue_name)) || Boolean(extractWinnerOfBout(bout.red_name));
               if (!hasPlaceholder) {
                 return bout;
               }
@@ -4070,12 +4120,14 @@ export default function App() {
               console.log(`Advancing ${info.blue} to Ring ${ring.ringNumber} Bout ${bout.bout} (Chung)`);
               newData.blue_name = info.blue.toUpperCase();
               if (info.blueClub) newData.blue_club = info.blueClub.toUpperCase();
+              else if (isPlaceholderClubStr(newData.blue_club)) newData.blue_club = '';
               boutChanged = true;
             }
             if (info.red && shouldUpdateField(newData.red_name, info.red)) {
               console.log(`Advancing ${info.red} to Ring ${ring.ringNumber} Bout ${bout.bout} (Hong)`);
               newData.red_name = info.red.toUpperCase();
               if (info.redClub) newData.red_club = info.redClub.toUpperCase();
+              else if (isPlaceholderClubStr(newData.red_club)) newData.red_club = '';
               boutChanged = true;
             }
             
@@ -4098,12 +4150,12 @@ export default function App() {
         return ring;
       });
 
-      // Check queue
+      // Check queue (scoped to currentEventId)
       updatedQueue = updatedQueue.map(item => {
-        if (isBoutMatch(item.data.bout, targetBoutStr)) {
+        if ((!item.data.eventId || item.data.eventId === currentEventId) && isBoutMatch(item.data.bout, targetBoutStr)) {
           found = true;
           if (item.data.isManuallyEdited) {
-            const hasPlaceholder = /WINNER(?: OF)?\s+/i.test(item.data.blue_name || '') || /WINNER(?: OF)?\s+/i.test(item.data.red_name || '');
+            const hasPlaceholder = Boolean(extractWinnerOfBout(item.data.blue_name)) || Boolean(extractWinnerOfBout(item.data.red_name));
             if (!hasPlaceholder) {
               return item;
             }
@@ -4115,12 +4167,14 @@ export default function App() {
             console.log(`Advancing ${info.blue} to Queue Bout ${item.data.bout} (Chung) - REPLACING: ${newData.blue_name}`);
             newData.blue_name = info.blue.toUpperCase();
             if (info.blueClub) newData.blue_club = info.blueClub.toUpperCase();
+            else if (isPlaceholderClubStr(newData.blue_club)) newData.blue_club = '';
             itemChanged = true;
           }
           if (info.red && shouldUpdateField(newData.red_name, info.red)) {
             console.log(`Advancing ${info.red} to Queue Bout ${item.data.bout} (Hong) - REPLACING: ${newData.red_name}`);
             newData.red_name = info.red.toUpperCase();
             if (info.redClub) newData.red_club = info.redClub.toUpperCase();
+            else if (isPlaceholderClubStr(newData.red_club)) newData.red_club = '';
             itemChanged = true;
           }
           
@@ -4132,7 +4186,7 @@ export default function App() {
         return item;
       });
 
-      // If not found anywhere, generate it (only if both players are available as per user request and it's not already completed in match history)
+      // If not found anywhere, generate it once both slots are known and it's not already completed in match history
       const isTargetCompletedInHistory = matchHistory.some(h => 
         isBoutMatch(h.bout, targetBoutStr) && 
         h.eventId === currentEventId && 
@@ -4142,26 +4196,11 @@ export default function App() {
       );
 
       if (!found && info.blue && info.red && !isTargetCompletedInHistory) {
-        const normalizedTarget = normalizeBoutNumber(targetBoutStr);
-        const boutNum = parseInt(normalizedTarget);
-        const prefix = normalizedTarget.charAt(0).toUpperCase();
-        let ringNum = 1;
-
-        if (!isNaN(boutNum) && boutNum >= 1000) {
-          ringNum = Math.floor(boutNum / 1000);
-        } else if (prefix === 'A') ringNum = 1;
-        else if (prefix === 'B') ringNum = 2;
-        else if (prefix === 'C') ringNum = 3;
-        else if (prefix === 'D') ringNum = 4;
-        else if (prefix === 'E') ringNum = 5;
-        else if (prefix === 'F') ringNum = 6;
-        else if (prefix === 'G') ringNum = 7;
-        else if (prefix === 'H') ringNum = 8;
-        
+        const ringNum = info.ring || getRingFromBout(targetBoutStr);
         const newBout: MatchData = {
           ring: ringNum,
-          bout: targetBoutStr,
-          category: info.category,
+          bout: formatBoutNumber(ringNum, targetBoutStr, boutNumberingMode),
+          category: (info.category || '').toUpperCase(),
           blue_name: (info.blue || '').toUpperCase(),
           blue_club: (info.blueClub || '').toUpperCase(),
           red_name: (info.red || '').toUpperCase(),
@@ -4185,7 +4224,7 @@ export default function App() {
       localStorage.setItem('tkd_bout_queue', JSON.stringify(updatedQueue));
       localStorage.setItem('tkd_rings', JSON.stringify(updatedRings));
     }
-  }, [mappings, matchHistory, currentEventId, boutQueue, rings]);
+  }, [mappings, matchHistory, currentEventId, boutQueue, rings, boutNumberingMode]);
 
   // Auto-pull logic removed as per user request (manual pull only)
   
@@ -4605,55 +4644,131 @@ export default function App() {
   const checkAndGenerateNextBout = (completedBout: string | number, winnerName: string, winnerClub: string, categoryName?: string) => {
     if (!currentEventId) return;
 
-    const normHelper = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '').trim();
+    const normHelper = (s?: string | null) => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '').trim();
+    const isWildcardCat = (s?: string | null) => {
+      const n = normHelper(s);
+      return !n || n === 'autoextracted' || n === 'autoextractedfromfile';
+    };
+    const isPlaceholderNameStr = (name?: string | null) => {
+      if (!name) return true;
+      const u = name.trim().toUpperCase();
+      return (
+        u === '' ||
+        u === '-' ||
+        u === '---' ||
+        u === 'WINNER' ||
+        u === 'TBD' ||
+        Boolean(extractWinnerOfBout(name)) ||
+        cleanPlaceholder(name) === '---'
+      );
+    };
+    const isPlaceholderClubStr = (club?: string | null) => {
+      if (!club) return true;
+      const u = club.trim().toUpperCase();
+      return !u || u === '-' || u === '---' || u === 'CLUB A' || u === 'CLUB B' || /^(?:BLUE|RED)\s*CLUB[A-Z0-9]*$/i.test(u);
+    };
 
-    // Resolve category helper
     const getMappingCategory = (m: any) => {
-      if (m.categoryName && m.categoryName !== "Auto-Extracted" && m.categoryName !== "Auto-Extracted from File") {
+      if (!isWildcardCat(m.categoryName)) {
         return m.categoryName;
       }
-      const nextMatch = boutQueue.find(b => isBoutMatch(b.data.bout, m.nextBout)) ||
-                        rings.flatMap(r => [r.currentBout, r.onDeck, r.inTheHole]).find(b => b && isBoutMatch(b.bout, m.nextBout));
-      if (nextMatch) {
-        return nextMatch.category || nextMatch.data?.category || '';
-      }
-      return '';
+      const nextMatch = boutQueue.find(b => b.data.eventId === currentEventId && isBoutMatch(b.data.bout, m.nextBout))?.data ||
+                        rings.flatMap(r => [r.currentBout, r.onDeck, r.inTheHole]).find(b => b && b.eventId === currentEventId && isBoutMatch(b.bout, m.nextBout));
+      return nextMatch?.category || '';
     };
 
     const compBoutHistObj = matchHistory.find(h => isBoutMatch(h.bout, completedBout) && h.eventId === currentEventId);
     const resolvedCat = categoryName || (compBoutHistObj ? compBoutHistObj.category : '');
+    const eventMappings = mappings.filter(m => !m.eventId || m.eventId === currentEventId);
 
-    // 1. Find mappings where this bout is a source and categories match
-    const relevantMappings = mappings.filter(m => {
-      const boutsMatch = isBoutMatch(m.sourceBout, completedBout);
-      if (!boutsMatch) return false;
-
+    // 1. Find mappings matching completedBout (strict category first, then wildcard/fallback)
+    let relevantMappings = eventMappings.filter(m => {
+      if (!isBoutMatch(m.sourceBout, completedBout)) return false;
       const mappingCategory = getMappingCategory(m);
-      if (resolvedCat && mappingCategory) {
+      if (resolvedCat && !isWildcardCat(mappingCategory)) {
         return normHelper(mappingCategory) === normHelper(resolvedCat);
       }
       return true;
     });
-    
+
+    if (relevantMappings.length === 0) {
+      relevantMappings = eventMappings.filter(m => isBoutMatch(m.sourceBout, completedBout));
+    }
+
+    // Also discover direct "WINNER OF <completedBout>" placeholders in queue or rings that might not have a mapping row
+    const seenTargets = new Set(
+      relevantMappings.map(m => `${normalizeBoutNumber(m.nextBout)}_${(m.slot || '').toLowerCase().includes('hong') || (m.slot || '').toLowerCase().includes('red') ? 'Hong' : 'Chung'}`)
+    );
+
+    const inspectForDirectPlaceholder = (b: MatchData | null | undefined) => {
+      if (!b || (b.eventId && b.eventId !== currentEventId)) return;
+      const blueRef = extractWinnerOfBout(b.blue_name);
+      if (blueRef && isBoutMatch(blueRef, completedBout)) {
+        const key = `${normalizeBoutNumber(b.bout)}_Chung`;
+        if (!seenTargets.has(key)) {
+          seenTargets.add(key);
+          relevantMappings.push({
+            id: `virtual_${b.bout}_Chung`,
+            eventId: currentEventId,
+            eventName: '',
+            categoryName: b.category || resolvedCat || '',
+            sourceBout: String(completedBout),
+            nextBout: String(b.bout),
+            slot: 'Chung',
+            ring: b.ring
+          } as any);
+        }
+      }
+      const redRef = extractWinnerOfBout(b.red_name);
+      if (redRef && isBoutMatch(redRef, completedBout)) {
+        const key = `${normalizeBoutNumber(b.bout)}_Hong`;
+        if (!seenTargets.has(key)) {
+          seenTargets.add(key);
+          relevantMappings.push({
+            id: `virtual_${b.bout}_Hong`,
+            eventId: currentEventId,
+            eventName: '',
+            categoryName: b.category || resolvedCat || '',
+            sourceBout: String(completedBout),
+            nextBout: String(b.bout),
+            slot: 'Hong',
+            ring: b.ring
+          } as any);
+        }
+      }
+    };
+
+    boutQueue.forEach(q => inspectForDirectPlaceholder(q.data));
+    rings.forEach(r => {
+      inspectForDirectPlaceholder(r.currentBout);
+      inspectForDirectPlaceholder(r.onDeck);
+      inspectForDirectPlaceholder(r.inTheHole);
+    });
+
     for (const mapping of relevantMappings) {
       const nextBoutId = mapping.nextBout;
-      const targetCategory = getMappingCategory(mapping);
-      
-      // 2. Find the other mapping for the same nextBout within the same category
-      const otherMapping = mappings.find(m => 
-        isBoutMatch(m.nextBout, nextBoutId) && 
-        m.id !== mapping.id &&
-        normHelper(getMappingCategory(m)) === normHelper(targetCategory)
-      );
-      
+      const targetCategory = getMappingCategory(mapping) || resolvedCat || '';
+      const slotNormalized: 'Chung' | 'Hong' =
+        (mapping.slot || '').toLowerCase().includes('hong') || (mapping.slot || '').toLowerCase().includes('red')
+          ? 'Hong'
+          : 'Chung';
+
+      // Find the other mapping for the same nextBout
+      const otherMapping = eventMappings.find(m => {
+        if (!isBoutMatch(m.nextBout, nextBoutId) || m.id === mapping.id) return false;
+        const mSlot = (m.slot || '').toLowerCase().includes('hong') || (m.slot || '').toLowerCase().includes('red') ? 'Hong' : 'Chung';
+        if (mSlot === slotNormalized) return false;
+        const otherCat = getMappingCategory(m);
+        return isWildcardCat(targetCategory) || isWildcardCat(otherCat) || normHelper(otherCat) === normHelper(targetCategory);
+      });
+
       let blue_name = '';
       let blue_club = '';
       let red_name = '';
       let red_club = '';
-      
       let shouldGenerate = false;
 
-      if (mapping.slot === 'Chung') {
+      if (slotNormalized === 'Chung') {
         blue_name = winnerName;
         blue_club = winnerClub;
       } else {
@@ -4662,17 +4777,21 @@ export default function App() {
       }
 
       if (otherMapping) {
-        // Check if the other source bout has a winner under the same category
-        const otherWinner = matchHistory.find(h => 
-          isBoutMatch(h.bout, otherMapping.sourceBout) && 
+        const otherWinner = matchHistory.find(h =>
+          isBoutMatch(h.bout, otherMapping.sourceBout) &&
           h.eventId === currentEventId &&
-          normHelper(h.category) === normHelper(targetCategory)
+          (isWildcardCat(targetCategory) || isWildcardCat(h.category) || normHelper(h.category) === normHelper(targetCategory))
+        ) || matchHistory.find(h =>
+          isBoutMatch(h.bout, otherMapping.sourceBout) &&
+          h.eventId === currentEventId
         );
-        if (otherWinner) {
+
+        if (otherWinner && otherWinner.winner && otherWinner.winner !== '-' && otherWinner.winner.trim() !== '') {
           const isOtherNoWinner = ['NO WINNER', 'DOUBLE NO-SHOW', 'NO CONTEST'].includes((otherWinner.winner || '').trim().toUpperCase());
           const resolvedOtherWinner = isOtherNoWinner ? 'BYE' : otherWinner.winner;
           const resolvedOtherClub = isOtherNoWinner ? '' : (otherWinner.winnerClub || '');
-          if (otherMapping.slot === 'Chung') {
+          const otherSlot = (otherMapping.slot || '').toLowerCase().includes('hong') || (otherMapping.slot || '').toLowerCase().includes('red') ? 'Hong' : 'Chung';
+          if (otherSlot === 'Chung') {
             blue_name = resolvedOtherWinner;
             blue_club = resolvedOtherClub;
           } else {
@@ -4682,41 +4801,21 @@ export default function App() {
           shouldGenerate = true;
         }
       } else {
-        // Only one source bout, so the other player is already available (e.g. bye)
         shouldGenerate = true;
       }
 
-      // Check if already in queue (with match on category name to avoid cross-category overwrites)
-      const existingQueueIndex = boutQueue.findIndex(q => 
-        isBoutMatch(q.data.bout, nextBoutId) && 
-        q.data.eventId === currentEventId && 
-        normHelper(q.data.category) === normHelper(targetCategory)
-      );
-      
-      if (existingQueueIndex !== -1) {
-        // Update existing bout in queue
-        setBoutQueue(prev => {
-          const updated = [...prev];
-          const existing = updated[existingQueueIndex].data;
-          if (existing.isManuallyEdited) {
-            const hasPlaceholder = /WINNER(?: OF)?\s+/i.test(existing.blue_name || '') || /WINNER(?: OF)?\s+/i.test(existing.red_name || '');
-            if (!hasPlaceholder) {
-              return prev;
-            }
-          }
-          updated[existingQueueIndex].data = {
-            ...existing,
-            blue_name: blue_name ? blue_name.toUpperCase() : existing.blue_name,
-            blue_club: blue_club ? blue_club.toUpperCase() : existing.blue_club,
-            red_name: red_name ? red_name.toUpperCase() : existing.red_name,
-            red_club: red_club ? red_club.toUpperCase() : existing.red_club,
-          };
-          localStorage.setItem('tkd_bout_queue', JSON.stringify(updated));
-          return updated;
-        });
-      }
+      const matchesTargetCategory = (boutCat?: string | null) => {
+        if (isWildcardCat(targetCategory) || isWildcardCat(boutCat)) return true;
+        return normHelper(boutCat) === normHelper(targetCategory);
+      };
 
-      // Check and update if already in rings (with category validation)
+      const existsInRings = rings.some(r => (
+        (r.currentBout && isBoutMatch(r.currentBout.bout, nextBoutId) && (!r.currentBout.eventId || r.currentBout.eventId === currentEventId) && matchesTargetCategory(r.currentBout.category)) ||
+        (r.onDeck && isBoutMatch(r.onDeck.bout, nextBoutId) && (!r.onDeck.eventId || r.onDeck.eventId === currentEventId) && matchesTargetCategory(r.onDeck.category)) ||
+        (r.inTheHole && isBoutMatch(r.inTheHole.bout, nextBoutId) && (!r.inTheHole.eventId || r.inTheHole.eventId === currentEventId) && matchesTargetCategory(r.inTheHole.category))
+      ));
+
+      // Update rings if nextBout is already loaded in a ring slot
       setRings(prevRings => {
         let ringsModified = false;
         const nextRings = prevRings.map(r => {
@@ -4724,28 +4823,44 @@ export default function App() {
           let updatedRing = { ...r };
           ['currentBout', 'onDeck', 'inTheHole'].forEach(slot => {
             const boutInSlot = updatedRing[slot as keyof RingStatus] as MatchData | null;
-            if (boutInSlot && 
-                isBoutMatch(boutInSlot.bout, nextBoutId) && 
-                boutInSlot.eventId === currentEventId &&
-                normHelper(boutInSlot.category) === normHelper(targetCategory)) {
+            if (
+              boutInSlot &&
+              isBoutMatch(boutInSlot.bout, nextBoutId) &&
+              (!boutInSlot.eventId || boutInSlot.eventId === currentEventId) &&
+              (matchesTargetCategory(boutInSlot.category) || isBoutMatch(extractWinnerOfBout(slotNormalized === 'Chung' ? boutInSlot.blue_name : boutInSlot.red_name), completedBout))
+            ) {
               if (boutInSlot.isManuallyEdited) {
-                const hasPlaceholder = /WINNER(?: OF)?\s+/i.test(boutInSlot.blue_name || '') || /WINNER(?: OF)?\s+/i.test(boutInSlot.red_name || '');
-                if (!hasPlaceholder) {
-                  return;
-                }
+                const hasPlaceholder = Boolean(extractWinnerOfBout(boutInSlot.blue_name)) || Boolean(extractWinnerOfBout(boutInSlot.red_name));
+                if (!hasPlaceholder) return;
               }
-              updatedRing = {
-                ...updatedRing,
-                [slot]: {
-                  ...boutInSlot,
-                  blue_name: blue_name ? blue_name.toUpperCase() : boutInSlot.blue_name,
-                  blue_club: blue_club ? blue_club.toUpperCase() : boutInSlot.blue_club,
-                  red_name: red_name ? red_name.toUpperCase() : boutInSlot.red_name,
-                  red_club: red_club ? red_club.toUpperCase() : boutInSlot.red_club,
-                }
-              };
-              ringChanged = true;
-              ringsModified = true;
+              const nextBlueName = blue_name && isPlaceholderNameStr(boutInSlot.blue_name) ? blue_name.toUpperCase() : boutInSlot.blue_name;
+              const nextBlueClub = blue_name && isPlaceholderNameStr(boutInSlot.blue_name)
+                ? (blue_club ? blue_club.toUpperCase() : (isPlaceholderClubStr(boutInSlot.blue_club) ? '' : boutInSlot.blue_club))
+                : boutInSlot.blue_club;
+              const nextRedName = red_name && isPlaceholderNameStr(boutInSlot.red_name) ? red_name.toUpperCase() : boutInSlot.red_name;
+              const nextRedClub = red_name && isPlaceholderNameStr(boutInSlot.red_name)
+                ? (red_club ? red_club.toUpperCase() : (isPlaceholderClubStr(boutInSlot.red_club) ? '' : boutInSlot.red_club))
+                : boutInSlot.red_club;
+
+              if (
+                nextBlueName !== boutInSlot.blue_name ||
+                nextBlueClub !== boutInSlot.blue_club ||
+                nextRedName !== boutInSlot.red_name ||
+                nextRedClub !== boutInSlot.red_club
+              ) {
+                updatedRing = {
+                  ...updatedRing,
+                  [slot]: {
+                    ...boutInSlot,
+                    blue_name: nextBlueName,
+                    blue_club: nextBlueClub,
+                    red_name: nextRedName,
+                    red_club: nextRedClub,
+                  }
+                };
+                ringChanged = true;
+                ringsModified = true;
+              }
             }
           });
           return ringChanged ? updatedRing : r;
@@ -4757,42 +4872,78 @@ export default function App() {
         return prevRings;
       });
 
-      if (existingQueueIndex === -1 && shouldGenerate) {
-        // Check if already in rings (check again because we might have just updated it above)
-        const existsInRings = rings.some(r => (
-          (r.currentBout && isBoutMatch(r.currentBout.bout, nextBoutId) && r.currentBout.eventId === currentEventId && normHelper(r.currentBout.category) === normHelper(targetCategory)) || 
-          (r.onDeck && isBoutMatch(r.onDeck.bout, nextBoutId) && r.onDeck.eventId === currentEventId && normHelper(r.onDeck.category) === normHelper(targetCategory)) || 
-          (r.inTheHole && isBoutMatch(r.inTheHole.bout, nextBoutId) && r.inTheHole.eventId === currentEventId && normHelper(r.inTheHole.category) === normHelper(targetCategory))
-        ));
+      // Atomically update existing bouts in boutQueue or generate a new bout inside setBoutQueue
+      setBoutQueue(prev => {
+        let matchedInQueue = false;
+        let queueModified = false;
 
-        if (!existsInRings) {
-          // Generate the bout
-          const ringNum = getRingFromBout(nextBoutId);
+        const updated = prev.map(q => {
+          if (
+            isBoutMatch(q.data.bout, nextBoutId) &&
+            (!q.data.eventId || q.data.eventId === currentEventId) &&
+            (matchesTargetCategory(q.data.category) || isBoutMatch(extractWinnerOfBout(slotNormalized === 'Chung' ? q.data.blue_name : q.data.red_name), completedBout))
+          ) {
+            matchedInQueue = true;
+            if (q.data.isManuallyEdited) {
+              const hasPlaceholder = Boolean(extractWinnerOfBout(q.data.blue_name)) || Boolean(extractWinnerOfBout(q.data.red_name));
+              if (!hasPlaceholder) return q;
+            }
+            const existing = q.data;
+            const nextBlueName = blue_name && isPlaceholderNameStr(existing.blue_name) ? blue_name.toUpperCase() : existing.blue_name;
+            const nextBlueClub = blue_name && isPlaceholderNameStr(existing.blue_name)
+              ? (blue_club ? blue_club.toUpperCase() : (isPlaceholderClubStr(existing.blue_club) ? '' : existing.blue_club))
+              : existing.blue_club;
+            const nextRedName = red_name && isPlaceholderNameStr(existing.red_name) ? red_name.toUpperCase() : existing.red_name;
+            const nextRedClub = red_name && isPlaceholderNameStr(existing.red_name)
+              ? (red_club ? red_club.toUpperCase() : (isPlaceholderClubStr(existing.red_club) ? '' : existing.red_club))
+              : existing.red_club;
+
+            if (
+              nextBlueName !== existing.blue_name ||
+              nextBlueClub !== existing.blue_club ||
+              nextRedName !== existing.red_name ||
+              nextRedClub !== existing.red_club
+            ) {
+              queueModified = true;
+              return {
+                ...q,
+                data: {
+                  ...existing,
+                  blue_name: nextBlueName,
+                  blue_club: nextBlueClub,
+                  red_name: nextRedName,
+                  red_club: nextRedClub,
+                }
+              };
+            }
+          }
+          return q;
+        });
+
+        if (!matchedInQueue && shouldGenerate && !existsInRings) {
+          const ringNum = (mapping as any).ring || getRingFromBout(nextBoutId);
           const newMatch: MatchData = {
             ring: ringNum,
-            bout: nextBoutId,
+            bout: formatBoutNumber(ringNum, nextBoutId, boutNumberingMode),
             blue_name: blue_name.toUpperCase(),
             blue_club: blue_club.toUpperCase(),
             red_name: red_name.toUpperCase(),
             red_club: red_club.toUpperCase(),
-            category: targetCategory.toUpperCase(), 
+            category: targetCategory.toUpperCase(),
             privacy_mode: false,
             eventId: currentEventId
           };
-          
-          setBoutQueue(prev => {
-            const isDuplicate = prev.some(q => 
-              isBoutMatch(q.data.bout, nextBoutId) && 
-              q.data.eventId === currentEventId &&
-              normHelper(q.data.category) === normHelper(targetCategory)
-            );
-            if (isDuplicate) return prev;
-            const updated = [...prev, { id: `auto_${currentEventId}_${nextBoutId}_${Date.now()}`, data: newMatch }];
-            localStorage.setItem('tkd_bout_queue', JSON.stringify(updated));
-            return updated;
-          });
+          const nextArr = [...updated, { id: `auto_${currentEventId}_${nextBoutId}_${Date.now()}`, data: newMatch }];
+          localStorage.setItem('tkd_bout_queue', JSON.stringify(nextArr));
+          return nextArr;
         }
-      }
+
+        if (queueModified) {
+          localStorage.setItem('tkd_bout_queue', JSON.stringify(updated));
+          return updated;
+        }
+        return prev;
+      });
     }
   };
 
@@ -5632,6 +5783,7 @@ export default function App() {
         winnerDisplaySeconds={winnerDisplaySeconds}
         showFinalScore={isScreen2}
         showJudgeBreakdown={showPoomsaeJudgeBreakdown}
+        poomsaeCount={ringPoomsaeTargets?.[selectedRingObj.ringNumber]?.poomsaeCount || poomsaeScoringCount}
         blueScoreSummary={summaries?.blue || null}
         redScoreSummary={summaries?.red || null}
       />
@@ -5660,6 +5812,7 @@ export default function App() {
         currentEventDate={getCurrentEventDate()}
         judgeNumber={judgeScreenNumber}
         defaultJudgeCount={poomsaeJudgeCount}
+        defaultPoomsaeCount={poomsaeScoringCount}
         scoringTarget={ringPoomsaeTargets?.[selectedRingObj.ringNumber] || null}
         poomsaeSelection={ringPoomsaeSelections?.[selectedRingObj.ringNumber] || null}
         existingScores={poomsaeJudgeScores}
@@ -6527,6 +6680,7 @@ export default function App() {
                         poomsaeSelection={ringPoomsaeSelections?.[selectedRingObj.ringNumber] || null}
                         onChangePoomsaeSelection={(field, value) => handleUpdateRingPoomsaeSelection(selectedRingObj.ringNumber, field, value)}
                         defaultPoomsaeJudgeCount={poomsaeJudgeCount}
+                        defaultPoomsaeCount={poomsaeScoringCount}
                         defaultPoomsaeRevealMode={poomsaeJudgeRevealMode}
                         poomsaeScoringTarget={ringPoomsaeTargets?.[selectedRingObj.ringNumber] || null}
                         poomsaeJudgeScores={poomsaeJudgeScores}
@@ -6895,6 +7049,7 @@ export default function App() {
                 winnerDisplaySeconds={winnerDisplaySeconds}
                 showFinalScore={isScreen2}
                 showJudgeBreakdown={showPoomsaeJudgeBreakdown}
+                poomsaeCount={ringPoomsaeTargets?.[ringObj.ringNumber]?.poomsaeCount || poomsaeScoringCount}
                 blueScoreSummary={summaries?.blue || null}
                 redScoreSummary={summaries?.red || null}
               />
@@ -7034,6 +7189,7 @@ export default function App() {
                       poomsaeSelection={ringPoomsaeSelections?.[ring.ringNumber] || null}
                       onChangePoomsaeSelection={(field, value) => handleUpdateRingPoomsaeSelection(ring.ringNumber, field, value)}
                       defaultPoomsaeJudgeCount={poomsaeJudgeCount}
+                      defaultPoomsaeCount={poomsaeScoringCount}
                       defaultPoomsaeRevealMode={poomsaeJudgeRevealMode}
                       poomsaeScoringTarget={ringPoomsaeTargets?.[ring.ringNumber] || null}
                       poomsaeJudgeScores={poomsaeJudgeScores}
@@ -7083,6 +7239,7 @@ export default function App() {
                           poomsaeSelection={ringPoomsaeSelections?.[ring.ringNumber] || null}
                           onChangePoomsaeSelection={(field, value) => handleUpdateRingPoomsaeSelection(ring.ringNumber, field, value)}
                           defaultPoomsaeJudgeCount={poomsaeJudgeCount}
+                          defaultPoomsaeCount={poomsaeScoringCount}
                           defaultPoomsaeRevealMode={poomsaeJudgeRevealMode}
                           poomsaeScoringTarget={ringPoomsaeTargets?.[ring.ringNumber] || null}
                           poomsaeJudgeScores={poomsaeJudgeScores}
@@ -8141,6 +8298,69 @@ export default function App() {
                           )}
                         >
                           After All Enter
+                        </button>
+                      </div>
+                    </div>
+                    <div className="p-4 bg-slate-50 rounded-xl border border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3 col-span-1 md:col-span-2">
+                      <div>
+                        <p className="text-sm font-bold text-slate-700 font-sans flex items-center gap-2">
+                          <Trophy size={15} className="text-red-600" />
+                          Poomsae Scoring — 1 Poomsae or 2 Poomsae
+                        </p>
+                        <p className="text-[10px] text-slate-500 font-sans">
+                          Choose whether final score is for 1 Poomsae (out of 10.00) or 2 Poomsae accumulated (P1 + P2 out of 20.00)
+                        </p>
+                      </div>
+                      <div className="flex bg-slate-200 p-1 rounded-xl shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPoomsaeScoringCount(1);
+                            setRingPoomsaeTargets((prev) => {
+                              if (!prev) return prev;
+                              const next = { ...prev };
+                              Object.keys(next).forEach((k) => {
+                                const rNum = Number(k);
+                                if (next[rNum]) {
+                                  next[rNum] = { ...next[rNum], poomsaeCount: 1, activePoomsae: 1, updatedAt: Date.now() };
+                                }
+                              });
+                              return next;
+                            });
+                          }}
+                          className={cn(
+                            "px-3.5 py-1.5 text-xs font-black rounded-lg transition-all cursor-pointer whitespace-nowrap",
+                            poomsaeScoringCount === 1
+                              ? "bg-white text-slate-900 shadow-sm"
+                              : "text-slate-500 hover:text-slate-800"
+                          )}
+                        >
+                          1 Poomsae
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPoomsaeScoringCount(2);
+                            setRingPoomsaeTargets((prev) => {
+                              if (!prev) return prev;
+                              const next = { ...prev };
+                              Object.keys(next).forEach((k) => {
+                                const rNum = Number(k);
+                                if (next[rNum]) {
+                                  next[rNum] = { ...next[rNum], poomsaeCount: 2, updatedAt: Date.now() };
+                                }
+                              });
+                              return next;
+                            });
+                          }}
+                          className={cn(
+                            "px-3.5 py-1.5 text-xs font-black rounded-lg transition-all cursor-pointer whitespace-nowrap",
+                            poomsaeScoringCount === 2
+                              ? "bg-white text-slate-900 shadow-sm"
+                              : "text-slate-500 hover:text-slate-800"
+                          )}
+                        >
+                          2 Poomsae (Accumulate)
                         </button>
                       </div>
                     </div>
@@ -9524,6 +9744,7 @@ interface RingCardProps {
   poomsaeSelection?: RingPoomsaeSelection | null;
   onChangePoomsaeSelection?: (field: 'poomsae1' | 'poomsae2', value: string) => void;
   defaultPoomsaeJudgeCount?: 3 | 5 | 7;
+  defaultPoomsaeCount?: 1 | 2;
   defaultPoomsaeRevealMode?: 'one_by_one' | 'all_submitted';
   poomsaeScoringTarget?: RingPoomsaeScoringTarget | null;
   poomsaeJudgeScores?: PoomsaeJudgeScore[];
@@ -10215,7 +10436,8 @@ function AddRingModal({ onClose, onAdd, existingRings, namingMode }: AddRingModa
   );
 }
 
-function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdate, onPointsUpdate, onUpdateTotalBouts, onStart, onDelete, onWinnerSelect, currentEventId, onForceSync, isAutoPull, onToggleAutoPull, user, boutNumberingMode = 'alphanumeric', layout = 'winner', showInspectionPopupSetting = true, onReturnToQueue, onResumeSuspended, onRemoveSuspended, onSuspendCurrentBout, transfers = [], activeNameFontScale, activeClubFontScale, getStageForBout, timerState, defaultTimerSeconds = 90, onStartTimer, onStopTimer, onResetTimer, controllerMode = 'kyorugi', onChangeControllerMode, poomsaeSelection, onChangePoomsaeSelection, defaultPoomsaeJudgeCount = 5, defaultPoomsaeRevealMode = 'one_by_one', poomsaeScoringTarget, poomsaeJudgeScores = [], poomsaeJudgePresence = {}, onUpdatePoomsaeTarget, onClearPoomsaeScores, onSubmitPoomsaeScore }: RingCardProps & { currentEventId?: string | null, onForceSync?: (data: MatchData) => void }) {
+function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdate, onPointsUpdate, onUpdateTotalBouts, onStart, onDelete, onWinnerSelect, currentEventId, onForceSync, isAutoPull, onToggleAutoPull, user, boutNumberingMode = 'alphanumeric', layout = 'winner', showInspectionPopupSetting = true, onReturnToQueue, onResumeSuspended, onRemoveSuspended, onSuspendCurrentBout, transfers = [], activeNameFontScale, activeClubFontScale, getStageForBout, timerState, defaultTimerSeconds = 90, onStartTimer, onStopTimer, onResetTimer, controllerMode = 'kyorugi', onChangeControllerMode, poomsaeSelection, onChangePoomsaeSelection, defaultPoomsaeJudgeCount = 5, defaultPoomsaeCount = 2, defaultPoomsaeRevealMode = 'one_by_one', poomsaeScoringTarget, poomsaeJudgeScores = [], poomsaeJudgePresence = {}, onUpdatePoomsaeTarget, onClearPoomsaeScores, onSubmitPoomsaeScore }: RingCardProps & { currentEventId?: string | null, onForceSync?: (data: MatchData) => void }) {
+  const ringPoomsaeCount: 1 | 2 = poomsaeScoringTarget?.poomsaeCount || defaultPoomsaeCount || 2;
   const [syncedNameScale] = useSyncedState<number>('tkd_active_name_font_scale', 100);
   const [syncedClubScale] = useSyncedState<number>('tkd_active_club_font_scale', 100);
   const effectiveNameScale = activeNameFontScale ?? syncedNameScale;
@@ -10724,7 +10946,7 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
                 const valPoomsae2 = isSelForCurrentBout ? (poomsaeSelection?.poomsae2 || '') : '';
                 return (
                   <div className="pt-3 border-t border-slate-100">
-                    <div className="grid grid-cols-2 gap-2 sm:gap-3">
+                    <div className={cn("grid gap-2 sm:gap-3", ringPoomsaeCount === 2 ? "grid-cols-2" : "grid-cols-1")}>
                       <div className="space-y-1 min-w-0">
                         <label
                           htmlFor={`ring-${ring.ringNumber}-poomsae-1`}
@@ -10746,27 +10968,29 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
                           ))}
                         </select>
                       </div>
-                      <div className="space-y-1 min-w-0">
-                        <label
-                          htmlFor={`ring-${ring.ringNumber}-poomsae-2`}
-                          className="block text-[9.5px] sm:text-xs font-black text-slate-600 uppercase tracking-wider px-0.5 truncate"
-                        >
-                          Selection for Poomsae 2
-                        </label>
-                        <select
-                          id={`ring-${ring.ringNumber}-poomsae-2`}
-                          value={valPoomsae2}
-                          onChange={(e) => onChangePoomsaeSelection('poomsae2', e.target.value)}
-                          className="w-full min-h-[40px] sm:min-h-[42px] px-2 sm:px-3 py-1.5 sm:py-2 bg-slate-50 hover:bg-white border border-slate-200 focus:border-red-500 focus:bg-white rounded-xl text-xs sm:text-base font-bold text-slate-800 outline-none transition-colors cursor-pointer truncate"
-                        >
-                          <option value="">-- Select Poomsae 2 --</option>
-                          {POOMSAE_FORMS.map((form) => (
-                            <option key={form} value={form}>
-                              {form}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
+                      {ringPoomsaeCount === 2 && (
+                        <div className="space-y-1 min-w-0">
+                          <label
+                            htmlFor={`ring-${ring.ringNumber}-poomsae-2`}
+                            className="block text-[9.5px] sm:text-xs font-black text-slate-600 uppercase tracking-wider px-0.5 truncate"
+                          >
+                            Selection for Poomsae 2
+                          </label>
+                          <select
+                            id={`ring-${ring.ringNumber}-poomsae-2`}
+                            value={valPoomsae2}
+                            onChange={(e) => onChangePoomsaeSelection('poomsae2', e.target.value)}
+                            className="w-full min-h-[40px] sm:min-h-[42px] px-2 sm:px-3 py-1.5 sm:py-2 bg-slate-50 hover:bg-white border border-slate-200 focus:border-red-500 focus:bg-white rounded-xl text-xs sm:text-base font-bold text-slate-800 outline-none transition-colors cursor-pointer truncate"
+                          >
+                            <option value="">-- Select Poomsae 2 --</option>
+                            {POOMSAE_FORMS.map((form) => (
+                              <option key={form} value={form}>
+                                {form}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
                     </div>
                   </div>
                 );
@@ -10846,7 +11070,9 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
                       poomsaeScoringTarget.boutKey === 'idle' ||
                       poomsaeScoringTarget.boutKey === currentBoutKeyForTimer;
                     const activePoomsaeNum: 1 | 2 =
-                      (targetMatchesForVoice ? poomsaeScoringTarget?.activePoomsae : undefined) || 1;
+                      ringPoomsaeCount === 1
+                        ? 1
+                        : ((targetMatchesForVoice ? poomsaeScoringTarget?.activePoomsae : undefined) || 1);
                     const selectedPoomsaeName = isSelValid
                       ? activePoomsaeNum === 2
                         ? (poomsaeSelection?.poomsae2 || poomsaeSelection?.poomsae1 || '')
@@ -11084,7 +11310,9 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
                   ? 'blue'
                   : (targetMatches ? poomsaeScoringTarget?.activeSide : undefined) || 'blue';
                 const activePoomsae: 1 | 2 =
-                  (targetMatches ? poomsaeScoringTarget?.activePoomsae : undefined) || 1;
+                  ringPoomsaeCount === 1
+                    ? 1
+                    : ((targetMatches ? poomsaeScoringTarget?.activePoomsae : undefined) || 1);
                 const showOnScreen2 =
                   targetMatches && poomsaeScoringTarget?.showFinalScoreOnScreen !== undefined
                     ? poomsaeScoringTarget.showFinalScoreOnScreen
@@ -11111,26 +11339,44 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
                 const computeSideFinalDetails = (side: 'blue' | 'red') => {
                   const sScores = boutJudgeScores.filter((s) => s.side === side);
                   const p1R = calculatePoomsaePanelScore(sScores.filter((s) => s.poomsaeNo === 1), judgeCount);
-                  const p2R = calculatePoomsaePanelScore(sScores.filter((s) => s.poomsaeNo === 2), judgeCount);
+                  const p2R = ringPoomsaeCount === 2
+                    ? calculatePoomsaePanelScore(sScores.filter((s) => s.poomsaeNo === 2), judgeCount)
+                    : calculatePoomsaePanelScore([], judgeCount);
                   const p1Val = p1R.isComplete ? p1R.totalScore : null;
-                  const p2Val = p2R.isComplete ? p2R.totalScore : null;
-                  if (p1Val !== null && p2Val !== null) {
+                  const p2Val = ringPoomsaeCount === 2 && p2R.isComplete ? p2R.totalScore : null;
+                  if (ringPoomsaeCount === 2 && p1Val !== null && p2Val !== null) {
                     return {
-                      total: round2((p1Val + p2Val) / 2),
-                      accuracy: round2((p1R.avgAccuracy + p2R.avgAccuracy) / 2),
-                      presentation: round2((p1R.avgPresentation + p2R.avgPresentation) / 2),
+                      total: round2(p1Val + p2Val),
+                      accuracy: round2(p1R.avgAccuracy + p2R.avgAccuracy),
+                      presentation: round2(p1R.avgPresentation + p2R.avgPresentation),
+                      p1Total: p1Val,
+                      p2Total: p2Val,
                     };
                   }
                   if (p1Val !== null) {
-                    return { total: p1Val, accuracy: p1R.avgAccuracy, presentation: p1R.avgPresentation };
+                    return {
+                      total: p1Val,
+                      accuracy: p1R.avgAccuracy,
+                      presentation: p1R.avgPresentation,
+                      p1Total: p1Val,
+                      p2Total: null,
+                    };
                   }
-                  if (p2Val !== null) {
-                    return { total: p2Val, accuracy: p2R.avgAccuracy, presentation: p2R.avgPresentation };
+                  if (ringPoomsaeCount === 2 && p2Val !== null) {
+                    return {
+                      total: p2Val,
+                      accuracy: p2R.avgAccuracy,
+                      presentation: p2R.avgPresentation,
+                      p1Total: null,
+                      p2Total: p2Val,
+                    };
                   }
-                  return { total: null, accuracy: null, presentation: null };
+                  return { total: null, accuracy: null, presentation: null, p1Total: null, p2Total: null };
                 };
                 const blueFinalDetails = computeSideFinalDetails('blue');
-                const redFinalDetails = hasRedAthlete ? computeSideFinalDetails('red') : { total: null, accuracy: null, presentation: null };
+                const redFinalDetails = hasRedAthlete
+                  ? computeSideFinalDetails('red')
+                  : { total: null, accuracy: null, presentation: null, p1Total: null, p2Total: null };
                 const blueFinal = blueFinalDetails.total;
                 const redFinal = redFinalDetails.total;
 
@@ -11151,6 +11397,23 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
                         Poomsae Screen 2 — Judge Panels (Side-by-Side)
                       </span>
                       <div className="flex flex-wrap items-center gap-1.5">
+                        <div className="inline-flex bg-slate-100 p-0.5 rounded-lg border border-slate-200" title="Choose 1 Poomsae or 2 Poomsae (accumulated P1 + P2 points)">
+                          {([1, 2] as const).map((pCnt) => (
+                            <button
+                              key={pCnt}
+                              type="button"
+                              onClick={() => onUpdatePoomsaeTarget({ poomsaeCount: pCnt, ...(pCnt === 1 ? { activePoomsae: 1 } : {}) })}
+                              className={cn(
+                                "px-2 py-1 text-[10px] font-black rounded-md transition-all cursor-pointer whitespace-nowrap",
+                                ringPoomsaeCount === pCnt
+                                  ? "bg-red-600 text-white shadow-sm"
+                                  : "text-slate-600 hover:text-slate-900"
+                              )}
+                            >
+                              {pCnt} Poomsae
+                            </button>
+                          ))}
+                        </div>
                         <div className="inline-flex bg-slate-100 p-0.5 rounded-lg border border-slate-200">
                           {([3, 5, 7] as const).map((cnt) => (
                             <button
@@ -11279,23 +11542,35 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
                       </div>
                     </div>
 
-                    {/* Poomsae Form Switcher (P1 / P2) */}
+                    {/* Poomsae Form Switcher (1 Poomsae vs P1 / P2) */}
                     <div className="flex items-center justify-between gap-2">
-                      <div className="inline-flex bg-slate-100 p-0.5 rounded-lg border border-slate-200">
-                        {([1, 2] as const).map((pNo) => (
-                          <button
-                            key={pNo}
-                            type="button"
-                            onClick={() => onUpdatePoomsaeTarget({ activePoomsae: pNo })}
-                            className={cn(
-                              "px-3 py-1 rounded-md text-xs font-black uppercase transition-all cursor-pointer",
-                              activePoomsae === pNo ? "bg-amber-400 text-slate-950 shadow-sm" : "text-slate-600"
-                            )}
-                          >
-                            Poomsae {pNo}
-                          </button>
-                        ))}
-                      </div>
+                      {ringPoomsaeCount === 1 ? (
+                        <div className="inline-flex items-center gap-2 bg-slate-100 px-3 py-1 rounded-lg border border-slate-200">
+                          <span className="text-xs font-black uppercase text-slate-900">Poomsae 1</span>
+                          <span className="text-[10px] font-bold text-slate-500 uppercase">· Single Poomsae (Max 10.00)</span>
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <div className="inline-flex bg-slate-100 p-0.5 rounded-lg border border-slate-200">
+                            {([1, 2] as const).map((pNo) => (
+                              <button
+                                key={pNo}
+                                type="button"
+                                onClick={() => onUpdatePoomsaeTarget({ activePoomsae: pNo })}
+                                className={cn(
+                                  "px-3 py-1 rounded-md text-xs font-black uppercase transition-all cursor-pointer",
+                                  activePoomsae === pNo ? "bg-amber-400 text-slate-950 shadow-sm" : "text-slate-600"
+                                )}
+                              >
+                                Poomsae {pNo}
+                              </button>
+                            ))}
+                          </div>
+                          <span className="text-[10px] font-bold text-slate-500 uppercase">
+                            2 Poomsae Accumulated (P1 + P2)
+                          </span>
+                        </div>
+                      )}
                     </div>
 
                     {/* SIDE-BY-SIDE BLUE & RED JUDGE PANELS (ALWAYS SIDE-BY-SIDE ON HP & IPAD) */}
@@ -11644,7 +11919,9 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
                     {/* Final Calculated Match Score Output Bar */}
                     <div className="bg-slate-900 text-white rounded-xl p-3 flex flex-wrap items-center justify-between gap-3 font-mono">
                       <div>
-                        <div className="text-[9px] uppercase tracking-wider text-slate-400 font-bold">Match Totals</div>
+                        <div className="text-[9px] uppercase tracking-wider text-slate-400 font-bold">
+                          Match Totals · {ringPoomsaeCount === 2 ? '2 Poomsae (P1 + P2 Accumulated)' : '1 Poomsae'}
+                        </div>
                         <div className="text-xs text-slate-200">Official Poomsae Final Score Summary</div>
                       </div>
                       {(() => {
@@ -11704,6 +11981,11 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
                               <span className="text-amber-300">{formatPoomsaeScore(blueFinalDetails.presentation)}</span>
                             </div>
                           )}
+                          {ringPoomsaeCount === 2 && (blueFinalDetails.p1Total !== null || blueFinalDetails.p2Total !== null) && (
+                            <div className="text-[9px] text-cyan-200/80 tabular-nums">
+                              P1: {blueFinalDetails.p1Total !== null ? formatPoomsaeScore(blueFinalDetails.p1Total) : '-.--'} + P2: {blueFinalDetails.p2Total !== null ? formatPoomsaeScore(blueFinalDetails.p2Total) : '-.--'}
+                            </div>
+                          )}
                         </div>
                         {hasRedAthlete && (
                           <div>
@@ -11716,6 +11998,11 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
                                 <span className="text-red-100">{formatPoomsaeScore(redFinalDetails.accuracy)}</span>
                                 <span className="text-slate-500">/</span>
                                 <span className="text-amber-300">{formatPoomsaeScore(redFinalDetails.presentation)}</span>
+                              </div>
+                            )}
+                            {ringPoomsaeCount === 2 && (redFinalDetails.p1Total !== null || redFinalDetails.p2Total !== null) && (
+                              <div className="text-[9px] text-red-200/80 tabular-nums">
+                                P1: {redFinalDetails.p1Total !== null ? formatPoomsaeScore(redFinalDetails.p1Total) : '-.--'} + P2: {redFinalDetails.p2Total !== null ? formatPoomsaeScore(redFinalDetails.p2Total) : '-.--'}
                               </div>
                             )}
                           </div>
@@ -12356,6 +12643,23 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
                       Poomsae Mode Quick Setup
                     </span>
                     <div className="flex flex-wrap items-center gap-1.5">
+                      <div className="inline-flex bg-slate-100 p-0.5 rounded-lg border border-slate-200" title="Choose 1 Poomsae or 2 Poomsae (accumulated P1 + P2 points)">
+                        {([1, 2] as const).map((pCnt) => (
+                          <button
+                            key={pCnt}
+                            type="button"
+                            onClick={() => onUpdatePoomsaeTarget({ poomsaeCount: pCnt, ...(pCnt === 1 ? { activePoomsae: 1 } : {}) })}
+                            className={cn(
+                              "px-2 py-1 text-[10px] font-black rounded-md transition-all cursor-pointer whitespace-nowrap",
+                              ringPoomsaeCount === pCnt
+                                ? "bg-red-600 text-white shadow-sm"
+                                : "text-slate-600 hover:text-slate-900"
+                            )}
+                          >
+                            {pCnt} Poomsae
+                          </button>
+                        ))}
+                      </div>
                       <div className="inline-flex bg-slate-100 p-0.5 rounded-lg border border-slate-200">
                         {([3, 5, 7] as const).map((cnt) => (
                           <button

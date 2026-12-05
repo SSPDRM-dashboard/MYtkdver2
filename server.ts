@@ -590,9 +590,14 @@ async function startServer() {
         - Vertical Hierarchy: Flow is LEFT to RIGHT.
         - Match IDs: Rectangular boxes with alphanumeric codes (e.g., A01, A05, 2001) are Bout IDs.
         - Color Assignment: Upper line = Blue Side (Chung), Lower line = Red Side (Hong).
-        - Advancement: Winner of a previous match fills the slot (Upper=Blue, Lower=Red) in the next Bout ID box.
+        - Advancement & Next-Round Progression (CRITICAL):
+          - For EVERY match in the bracket tree that feeds a winner into a later bout (Round of 16 -> QF -> SF -> Final, etc.), you MUST include a mapping object in "mappings": {"sourceBout": "A01", "nextBout": "A24", "slot": "Chung" or "Hong", "categoryName": "..."}.
+          - Upper/top feeder line into a next match box is ALWAYS "Chung" (Blue). Lower/bottom feeder line into a next match box is ALWAYS "Hong" (Red).
+          - For later-round matches visible in the bracket (QF, SF, Final, or matches where one player has a bye and waits for a feeder match): include that later match in "matches" ONCE (no duplicate bouts), putting "WINNER OF <sourceBout>" (e.g. "WINNER OF A01") in the waiting corner's name and "" (empty string) in that waiting corner's club (never put generic placeholders like "BLUE CLUB" or "RED CLUB").
+          - Every "WINNER OF <bout>" placeholder in "matches" MUST have a matching entry in "mappings".
+          - Never output duplicate match entries for the same bout number in the same category/ring.
         - Player Names: Often start with "090 - ". Extract only the name.
-        - Club Names: Located directly BELOW or beside the player's name. CRITICAL: Always extract both blue_club (Chung) AND red_club (Hong). Never leave red_club blank if a club/team/state name or acronym is present for the Red/Hong corner competitor.
+        - Club Names: Located directly BELOW or beside the player's name. CRITICAL: Always extract both blue_club (Chung) AND red_club (Hong) for real players. Leave club empty "" for "WINNER OF ..." or "BYE" slots.
         - Ring Mapping: 
           - 1000s=Ring 1, 2000s=Ring 2, 3000s=Ring 3, 4000s=Ring 4, 5000s=Ring 5, 6000s=Ring 6, 
           - 7000s=Ring 7, 8000s=Ring 8, 9000s=Ring 9, 10000s=Ring 10, 11000s=Ring 11, 12000s=Ring 12.
@@ -613,7 +618,7 @@ async function startServer() {
         Return JSON matching this schema:
         {
           "matches": [{"bout": "A01", "ring": 1, "category": "...", "blue_name": "...", "blue_club": "...", "red_name": "...", "red_club": "..."}],
-          "mappings": [{"sourceBout": "A01", "nextBout": "A05", "slot": "Chung"}]
+          "mappings": [{"sourceBout": "A01", "nextBout": "A05", "slot": "Chung", "categoryName": "..."}]
         }
 
         CRITICAL FORMATTING RULES:
@@ -642,7 +647,7 @@ async function startServer() {
             },
           ],
           config: {
-            systemInstruction: "You are an automated tournament bracket data extractor. Extract match bouts, solo poomsae entries, and bout advancement trees from documents and images. You strictly output valid JSON matching the schema with no conversational filler, notes, or explanations.",
+            systemInstruction: "You are an automated tournament bracket data extractor. Extract match bouts, solo poomsae entries, and complete bout advancement trees from documents and images. You strictly output valid JSON matching the schema with no conversational filler, notes, or explanations.",
             responseMimeType: "application/json",
             thinkingConfig: isThinkingMode 
               ? { thinkingLevel: ThinkingLevel.HIGH } 
@@ -674,6 +679,7 @@ async function startServer() {
                       sourceBout: { type: Type.STRING },
                       nextBout: { type: Type.STRING },
                       slot: { type: Type.STRING, enum: ["Chung", "Hong"] },
+                      categoryName: { type: Type.STRING },
                     },
                     required: ["sourceBout", "nextBout", "slot"],
                   },
@@ -742,8 +748,10 @@ async function startServer() {
         2. Mappings where the sourceBout doesn't exist in the matches list.
         3. Mappings where sourceBout and nextBout are the same.
         4. Inconsistent capitalization (everything should be UPPERCASE).
-        5. Missing categories or club names if they can be inferred from context.
-        6. Missing red_club: If red_name is present but red_club is empty, infer red_club from red_name (e.g. if name contains club in parentheses or dash) or from team context in the same category. Never leave red_club blank when red_name exists.
+        5. Missing categories or club names if they can be inferred from context (clear generic placeholder clubs like "BLUE CLUB" or "RED CLUB" on "WINNER OF ..." slots).
+        6. Missing red_club: If red_name is present (and NOT a "WINNER OF ..." or "BYE" placeholder) but red_club is empty, infer red_club from red_name or team context in the same category.
+        7. Duplicate match rows for the same bout number in the same ring/category (merge them into a single clean row).
+        8. Missing advancement mappings: Every "WINNER OF <bout>" in matches MUST have a matching entry in mappings with slot "Chung" (blue) or "Hong" (red) and categoryName.
         
         ${isPoomsaeMode ? `
         POOMSAE MODE ACTIVE:
@@ -796,7 +804,8 @@ async function startServer() {
                     properties: {
                       sourceBout: { type: Type.STRING },
                       nextBout: { type: Type.STRING },
-                      slot: { type: Type.STRING }
+                      slot: { type: Type.STRING, enum: ["Chung", "Hong"] },
+                      categoryName: { type: Type.STRING }
                     }
                   }
                 }

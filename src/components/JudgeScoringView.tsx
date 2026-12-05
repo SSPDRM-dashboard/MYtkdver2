@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { ArrowLeft, Check, CheckCircle2, Minus, Plus, Send, Clock } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowLeft, Check, CheckCircle2, Maximize, Minimize, Minus, Plus, Send, Clock } from 'lucide-react';
 import {
   PoomsaeJudgeScore,
   RingPoomsaeScoringTarget,
@@ -25,6 +25,7 @@ interface JudgeScoringViewProps {
   currentEventDate?: string;
   judgeNumber: number;
   defaultJudgeCount: 3 | 5 | 7;
+  defaultPoomsaeCount?: 1 | 2;
   scoringTarget?: RingPoomsaeScoringTarget | null;
   poomsaeSelection?: RingPoomsaeSelection | null;
   existingScores: PoomsaeJudgeScore[];
@@ -52,6 +53,7 @@ export const JudgeScoringView: React.FC<JudgeScoringViewProps> = ({
   currentEventDate = '',
   judgeNumber,
   defaultJudgeCount,
+  defaultPoomsaeCount = 2,
   scoringTarget,
   poomsaeSelection,
   existingScores,
@@ -62,6 +64,68 @@ export const JudgeScoringView: React.FC<JudgeScoringViewProps> = ({
   onBack,
 }) => {
   const effectiveJudgeCount: 3 | 5 | 7 = scoringTarget?.judgeCount || defaultJudgeCount || 5;
+  const effectivePoomsaeCount: 1 | 2 = scoringTarget?.poomsaeCount || defaultPoomsaeCount || 2;
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
+  const [isExpandedFullscreen, setIsExpandedFullscreen] = useState(false);
+  const isFullscreen = isNativeFullscreen || isExpandedFullscreen;
+
+  useEffect(() => {
+    const syncNativeFullscreen = () => {
+      const fsEl =
+        document.fullscreenElement ||
+        (document as Document & { webkitFullscreenElement?: Element | null }).webkitFullscreenElement ||
+        null;
+      setIsNativeFullscreen(Boolean(fsEl));
+      if (!fsEl) {
+        setIsExpandedFullscreen(false);
+      }
+    };
+    document.addEventListener('fullscreenchange', syncNativeFullscreen);
+    document.addEventListener('webkitfullscreenchange', syncNativeFullscreen);
+    return () => {
+      document.removeEventListener('fullscreenchange', syncNativeFullscreen);
+      document.removeEventListener('webkitfullscreenchange', syncNativeFullscreen);
+    };
+  }, []);
+
+  const toggleFullscreen = async () => {
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    const activeNativeEl = document.fullscreenElement || doc.webkitFullscreenElement;
+
+    if (activeNativeEl || isFullscreen) {
+      setIsExpandedFullscreen(false);
+      try {
+        if (document.fullscreenElement && document.exitFullscreen) {
+          await document.exitFullscreen();
+        } else if (doc.webkitFullscreenElement && doc.webkitExitFullscreen) {
+          await doc.webkitExitFullscreen();
+        }
+      } catch {
+        // Ignore native exit errors; expanded state is already cleared
+      }
+      return;
+    }
+
+    const target = (containerRef.current || document.documentElement) as HTMLElement & {
+      webkitRequestFullscreen?: () => Promise<void> | void;
+    };
+    try {
+      if (target?.requestFullscreen) {
+        await target.requestFullscreen();
+        if (document.fullscreenElement || doc.webkitFullscreenElement) return;
+      } else if (target?.webkitRequestFullscreen) {
+        await target.webkitRequestFullscreen();
+        if (document.fullscreenElement || doc.webkitFullscreenElement) return;
+      }
+    } catch {
+      // Fallback to expanded viewport fullscreen for iPad Safari / iframe restrictions
+    }
+    setIsExpandedFullscreen(true);
+  };
   const ringName =
     namingMode === 'number' ? String(ring.ringNumber) : String.fromCharCode(64 + ring.ringNumber);
 
@@ -75,15 +139,18 @@ export const JudgeScoringView: React.FC<JudgeScoringViewProps> = ({
     Boolean(current?.bout && scoringTarget.boutKey.endsWith(`_${current.bout}`));
 
   const controllerPoomsae: 1 | 2 =
-    targetMatchesBout && scoringTarget?.activePoomsae ? scoringTarget.activePoomsae : 1;
+    effectivePoomsaeCount === 1
+      ? 1
+      : (targetMatchesBout && scoringTarget?.activePoomsae ? scoringTarget.activePoomsae : 1);
 
   const [manualPoomsae, setManualPoomsae] = useState<1 | 2 | null>(null);
 
   useEffect(() => {
     setManualPoomsae(null);
-  }, [currentBoutKey]);
+  }, [currentBoutKey, effectivePoomsaeCount]);
 
-  const activePoomsae: 1 | 2 = manualPoomsae !== null ? manualPoomsae : controllerPoomsae;
+  const activePoomsae: 1 | 2 =
+    effectivePoomsaeCount === 1 ? 1 : (manualPoomsae !== null ? manualPoomsae : controllerPoomsae);
 
   const blueName = current?.privacy_mode ? 'Athlete (PDPA)' : cleanText(current?.blue_name);
   const redName = current?.privacy_mode ? 'Athlete (PDPA)' : cleanText(current?.red_name);
@@ -147,38 +214,43 @@ export const JudgeScoringView: React.FC<JudgeScoringViewProps> = ({
   const clearedAtThreshold =
     targetMatchesBout && scoringTarget?.clearedAt ? scoringTarget.clearedAt : 0;
 
-  // Existing submissions for blue and red
-  const existingBlue = useMemo(() => {
+  // Existing submissions for blue and red (active poomsae + individual P1/P2 for accumulation display)
+  const findExistingSubmission = (side: 'blue' | 'red', poomsaeNo: 1 | 2) => {
     if (!current) return null;
+    if (side === 'red' && !hasRedCompetitor) return null;
     const expectedId = buildPoomsaeJudgeScoreDocId({
       ringNumber: ring.ringNumber,
       eventId: current.eventId || currentEventId || 'default',
       boutNumber: current.bout,
-      side: 'blue',
-      poomsaeNo: activePoomsae,
+      side,
+      poomsaeNo,
       judgeNumber,
     });
     const found = existingScores.find((s) => s.id === expectedId);
     if (!found) return null;
     if (clearedAtThreshold > 0 && found.submittedAt < clearedAtThreshold) return null;
     return found;
-  }, [current, ring.ringNumber, currentEventId, activePoomsae, judgeNumber, existingScores, clearedAtThreshold]);
+  };
 
-  const existingRed = useMemo(() => {
-    if (!current || !hasRedCompetitor) return null;
-    const expectedId = buildPoomsaeJudgeScoreDocId({
-      ringNumber: ring.ringNumber,
-      eventId: current.eventId || currentEventId || 'default',
-      boutNumber: current.bout,
-      side: 'red',
-      poomsaeNo: activePoomsae,
-      judgeNumber,
-    });
-    const found = existingScores.find((s) => s.id === expectedId);
-    if (!found) return null;
-    if (clearedAtThreshold > 0 && found.submittedAt < clearedAtThreshold) return null;
-    return found;
-  }, [current, hasRedCompetitor, ring.ringNumber, currentEventId, activePoomsae, judgeNumber, existingScores, clearedAtThreshold]);
+  const existingBlueP1 = useMemo(
+    () => findExistingSubmission('blue', 1),
+    [current, ring.ringNumber, currentEventId, judgeNumber, existingScores, clearedAtThreshold]
+  );
+  const existingBlueP2 = useMemo(
+    () => (effectivePoomsaeCount === 2 ? findExistingSubmission('blue', 2) : null),
+    [current, effectivePoomsaeCount, ring.ringNumber, currentEventId, judgeNumber, existingScores, clearedAtThreshold]
+  );
+  const existingRedP1 = useMemo(
+    () => findExistingSubmission('red', 1),
+    [current, hasRedCompetitor, ring.ringNumber, currentEventId, judgeNumber, existingScores, clearedAtThreshold]
+  );
+  const existingRedP2 = useMemo(
+    () => (effectivePoomsaeCount === 2 ? findExistingSubmission('red', 2) : null),
+    [current, hasRedCompetitor, effectivePoomsaeCount, ring.ringNumber, currentEventId, judgeNumber, existingScores, clearedAtThreshold]
+  );
+
+  const existingBlue = activePoomsae === 2 ? existingBlueP2 : existingBlueP1;
+  const existingRed = activePoomsae === 2 ? existingRedP2 : existingRedP1;
 
   // Presentation score grid options (Photo 2: 16 options in 2 rows of 8)
   const PRESENTATION_ROW_1 = [0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2];
@@ -465,14 +537,21 @@ export const JudgeScoringView: React.FC<JudgeScoringViewProps> = ({
 
   return (
     <div
-      className="min-h-screen bg-slate-950 text-slate-100 flex flex-col pb-28"
+      ref={containerRef}
+      className={cn(
+        'bg-slate-950 text-slate-100 flex flex-col',
+        isFullscreen
+          ? 'fixed inset-0 z-50 w-screen h-[100dvh] overflow-y-auto pb-4'
+          : 'min-h-screen pb-28'
+      )}
       style={{
         backgroundImage:
           'linear-gradient(90deg, rgba(4, 58, 148, 0.55) 0%, rgba(8, 25, 62, 0.85) 48%, rgba(62, 8, 16, 0.85) 52%, rgba(138, 14, 24, 0.55) 100%)'
       }}
     >
-      {/* Top Bar */}
-      <header className="sticky top-0 z-30 bg-slate-900/95 backdrop-blur-md border-b border-slate-800 px-3 sm:px-5 py-2.5">
+      {/* Top Bar (Hidden in Fullscreen) */}
+      {!isFullscreen && (
+        <header className="sticky top-0 z-30 bg-slate-900/95 backdrop-blur-md border-b border-slate-800 px-3 sm:px-5 py-2.5">
         <div className="max-w-7xl mx-auto flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             {onBack && (
@@ -525,29 +604,37 @@ export const JudgeScoringView: React.FC<JudgeScoringViewProps> = ({
           </div>
 
           <div className="flex items-center gap-3">
-            {/* Poomsae Switcher P1 / P2 */}
-            <div className="flex items-center bg-slate-950 p-1 rounded-xl border border-slate-800">
-              <button
-                type="button"
-                onClick={() => setManualPoomsae(1)}
-                className={cn(
-                  'min-h-[38px] px-3 py-1 rounded-lg text-xs font-black uppercase transition-colors cursor-pointer',
-                  activePoomsae === 1 ? 'bg-amber-500 text-slate-950' : 'text-slate-400 hover:text-white'
-                )}
-              >
-                P1
-              </button>
-              <button
-                type="button"
-                onClick={() => setManualPoomsae(2)}
-                className={cn(
-                  'min-h-[38px] px-3 py-1 rounded-lg text-xs font-black uppercase transition-colors cursor-pointer',
-                  activePoomsae === 2 ? 'bg-amber-500 text-slate-950' : 'text-slate-400 hover:text-white'
-                )}
-              >
-                P2
-              </button>
-            </div>
+            {/* Poomsae Switcher (1 Poomsae badge vs P1 / P2 switcher) */}
+            {effectivePoomsaeCount === 1 ? (
+              <div className="flex items-center bg-slate-950 p-1 rounded-xl border border-slate-800">
+                <span className="min-h-[38px] px-3 py-1 rounded-lg text-xs font-black uppercase bg-amber-500 text-slate-950 flex items-center">
+                  1 Poomsae
+                </span>
+              </div>
+            ) : (
+              <div className="flex items-center bg-slate-950 p-1 rounded-xl border border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setManualPoomsae(1)}
+                  className={cn(
+                    'min-h-[38px] px-3 py-1 rounded-lg text-xs font-black uppercase transition-colors cursor-pointer',
+                    activePoomsae === 1 ? 'bg-amber-500 text-slate-950' : 'text-slate-400 hover:text-white'
+                  )}
+                >
+                  P1
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setManualPoomsae(2)}
+                  className={cn(
+                    'min-h-[38px] px-3 py-1 rounded-lg text-xs font-black uppercase transition-colors cursor-pointer',
+                    activePoomsae === 2 ? 'bg-amber-500 text-slate-950' : 'text-slate-400 hover:text-white'
+                  )}
+                >
+                  P2
+                </button>
+              </div>
+            )}
 
             <div className="hidden sm:flex items-center gap-2 text-xs text-slate-400">
               <span className="font-mono font-bold text-amber-300 text-sm tabular-nums">
@@ -555,12 +642,44 @@ export const JudgeScoringView: React.FC<JudgeScoringViewProps> = ({
               </span>
               <span>·</span>
               <span>{effectiveJudgeCount} Judges</span>
+              <span>·</span>
+              <span>{effectivePoomsaeCount === 2 ? '2 Poomsae (Sum)' : '1 Poomsae'}</span>
             </div>
+
+            <button
+              type="button"
+              onClick={toggleFullscreen}
+              className="min-h-[40px] sm:min-h-[44px] px-2.5 sm:px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 active:scale-95 text-white font-black text-[10px] sm:text-xs uppercase tracking-wider flex items-center gap-1.5 transition-all cursor-pointer shadow-lg shadow-blue-950/50 shrink-0 touch-manipulation select-none"
+              title="Enter Full Screen on Tablet"
+              aria-label="Enter Full Screen"
+            >
+              <Maximize size={15} />
+              <span className="hidden sm:inline">Full Screen</span>
+            </button>
           </div>
         </div>
       </header>
+      )}
 
-      <main className="flex-1 w-full max-w-7xl mx-auto px-1.5 sm:px-4 md:px-6 pt-2 sm:pt-4 space-y-2.5 sm:space-y-4">
+      {isFullscreen && (
+        <button
+          type="button"
+          onClick={toggleFullscreen}
+          className="fixed top-2 right-2.5 z-50 min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-900/75 hover:bg-slate-900/95 active:scale-95 border border-white/20 text-white/85 hover:text-white font-black text-[10px] sm:text-xs uppercase tracking-wider flex items-center gap-1.5 backdrop-blur-md shadow-lg transition-all cursor-pointer touch-manipulation select-none"
+          title="Exit Full Screen"
+          aria-label="Exit Full Screen"
+        >
+          <Minimize size={14} />
+          <span>Exit</span>
+        </button>
+      )}
+
+      <main
+        className={cn(
+          'flex-1 w-full mx-auto px-1.5 sm:px-4 md:px-6 space-y-2.5 sm:space-y-4 flex flex-col',
+          isFullscreen ? 'max-w-none pt-2 sm:pt-3' : 'max-w-7xl pt-2 sm:pt-4'
+        )}
+      >
         {/* WT Official Display Banner (Matching Photo Layout) */}
         <div className="bg-slate-900 border border-slate-800 rounded-xl sm:rounded-2xl p-2.5 sm:p-4 text-center space-y-1 shadow-md">
           <div className="flex flex-wrap items-center justify-center gap-2 sm:gap-3 text-[10px] sm:text-xs font-bold text-slate-300 uppercase tracking-widest">
@@ -584,7 +703,7 @@ export const JudgeScoringView: React.FC<JudgeScoringViewProps> = ({
         )}
 
         {/* SIDE-BY-SIDE DUAL BLUE & RED WT SCORING PANELS (ALWAYS SIDE BY SIDE ON HP & IPAD) */}
-        <div className="grid grid-cols-2 gap-1.5 sm:gap-4 md:gap-6 items-stretch">
+        <div className={cn("grid grid-cols-2 gap-1.5 sm:gap-4 md:gap-6 items-stretch", isFullscreen && "flex-1")}>
           {/* ================= BLUE (CHUNG) SIDE ================= */}
           <div className="rounded-2xl sm:rounded-3xl bg-gradient-to-b from-[#003882] via-[#002456] to-[#001333] border-2 border-[#00a2e8] p-2 sm:p-4 md:p-5 space-y-2 sm:space-y-4 shadow-[0_0_24px_rgba(0,162,232,0.35)] flex flex-col justify-between min-w-0">
             <div className="space-y-2 sm:space-y-4 min-w-0">
@@ -601,28 +720,34 @@ export const JudgeScoringView: React.FC<JudgeScoringViewProps> = ({
                   <p className="text-[9px] sm:text-xs md:text-sm font-bold text-[#00a2e8] uppercase tracking-wide truncate max-w-full">
                     {blueClub || '\u00A0'}
                   </p>
-                  <div className="flex items-center gap-1 p-1 rounded-lg bg-[#001333]/90 border border-[#00a2e8]/40 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => setManualPoomsae(1)}
-                      className={cn(
-                        'px-1.5 py-0.5 rounded text-[9px] sm:text-xs font-black uppercase transition-all cursor-pointer',
-                        activePoomsae === 1 ? 'bg-yellow-400 text-slate-950 shadow-sm' : 'text-slate-400 hover:text-white'
-                      )}
-                    >
+                  {effectivePoomsaeCount === 2 ? (
+                    <div className="flex items-center gap-1 p-1 rounded-lg bg-[#001333]/90 border border-[#00a2e8]/40 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setManualPoomsae(1)}
+                        className={cn(
+                          'px-1.5 py-0.5 rounded text-[9px] sm:text-xs font-black uppercase transition-all cursor-pointer',
+                          activePoomsae === 1 ? 'bg-yellow-400 text-slate-950 shadow-sm' : 'text-slate-400 hover:text-white'
+                        )}
+                      >
+                        P1
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setManualPoomsae(2)}
+                        className={cn(
+                          'px-1.5 py-0.5 rounded text-[9px] sm:text-xs font-black uppercase transition-all cursor-pointer',
+                          activePoomsae === 2 ? 'bg-yellow-400 text-slate-950 shadow-sm' : 'text-slate-400 hover:text-white'
+                        )}
+                      >
+                        P2
+                      </button>
+                    </div>
+                  ) : (
+                    <span className="px-2 py-0.5 rounded bg-yellow-400 text-slate-950 text-[9px] sm:text-xs font-black uppercase shrink-0">
                       P1
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setManualPoomsae(2)}
-                      className={cn(
-                        'px-1.5 py-0.5 rounded text-[9px] sm:text-xs font-black uppercase transition-all cursor-pointer',
-                        activePoomsae === 2 ? 'bg-yellow-400 text-slate-950 shadow-sm' : 'text-slate-400 hover:text-white'
-                      )}
-                    >
-                      P2
-                    </button>
-                  </div>
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -862,6 +987,16 @@ export const JudgeScoringView: React.FC<JudgeScoringViewProps> = ({
                           {round2(blueAcc + bluePresTotal).toFixed(2)}
                         </span>
                       </div>
+                      {effectivePoomsaeCount === 2 && (existingBlueP1 || existingBlueP2) && (
+                        <div className="text-[9px] sm:text-[11px] font-mono font-bold text-cyan-200/90 tabular-nums">
+                          {(() => {
+                            const curTotal = round2(blueAcc + bluePresTotal);
+                            const p1Val = activePoomsae === 1 ? curTotal : (existingBlueP1 ? existingBlueP1.total : 0);
+                            const p2Val = activePoomsae === 2 ? curTotal : (existingBlueP2 ? existingBlueP2.total : 0);
+                            return `P1 (${p1Val.toFixed(2)}) + P2 (${p2Val.toFixed(2)}) = ${round2(p1Val + p2Val).toFixed(2)}`;
+                          })()}
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
@@ -922,28 +1057,34 @@ export const JudgeScoringView: React.FC<JudgeScoringViewProps> = ({
                     <p className="text-[9px] sm:text-xs md:text-sm font-bold text-[#ff8a8a] uppercase tracking-wide truncate max-w-full">
                       {redClub || '\u00A0'}
                     </p>
-                    <div className="flex items-center gap-1 p-1 rounded-lg bg-[#2e0205]/90 border border-[#ed1c24]/40 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => setManualPoomsae(1)}
-                        className={cn(
-                          'px-1.5 py-0.5 rounded text-[9px] sm:text-xs font-black uppercase transition-all cursor-pointer',
-                          activePoomsae === 1 ? 'bg-yellow-400 text-slate-950 shadow-sm' : 'text-slate-400 hover:text-white'
-                        )}
-                      >
+                    {effectivePoomsaeCount === 2 ? (
+                      <div className="flex items-center gap-1 p-1 rounded-lg bg-[#2e0205]/90 border border-[#ed1c24]/40 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setManualPoomsae(1)}
+                          className={cn(
+                            'px-1.5 py-0.5 rounded text-[9px] sm:text-xs font-black uppercase transition-all cursor-pointer',
+                            activePoomsae === 1 ? 'bg-yellow-400 text-slate-950 shadow-sm' : 'text-slate-400 hover:text-white'
+                          )}
+                        >
+                          P1
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setManualPoomsae(2)}
+                          className={cn(
+                            'px-1.5 py-0.5 rounded text-[9px] sm:text-xs font-black uppercase transition-all cursor-pointer',
+                            activePoomsae === 2 ? 'bg-yellow-400 text-slate-950 shadow-sm' : 'text-slate-400 hover:text-white'
+                          )}
+                        >
+                          P2
+                        </button>
+                      </div>
+                    ) : (
+                      <span className="px-2 py-0.5 rounded bg-yellow-400 text-slate-950 text-[9px] sm:text-xs font-black uppercase shrink-0">
                         P1
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setManualPoomsae(2)}
-                        className={cn(
-                          'px-1.5 py-0.5 rounded text-[9px] sm:text-xs font-black uppercase transition-all cursor-pointer',
-                          activePoomsae === 2 ? 'bg-yellow-400 text-slate-950 shadow-sm' : 'text-slate-400 hover:text-white'
-                        )}
-                      >
-                        P2
-                      </button>
-                    </div>
+                      </span>
+                    )}
                   </div>
                 </div>
 
@@ -1183,6 +1324,16 @@ export const JudgeScoringView: React.FC<JudgeScoringViewProps> = ({
                             {round2(redAcc + redPresTotal).toFixed(2)}
                           </span>
                         </div>
+                        {effectivePoomsaeCount === 2 && (existingRedP1 || existingRedP2) && (
+                          <div className="text-[9px] sm:text-[11px] font-mono font-bold text-red-200/90 tabular-nums">
+                            {(() => {
+                              const curTotal = round2(redAcc + redPresTotal);
+                              const p1Val = activePoomsae === 1 ? curTotal : (existingRedP1 ? existingRedP1.total : 0);
+                              const p2Val = activePoomsae === 2 ? curTotal : (existingRedP2 ? existingRedP2.total : 0);
+                              return `P1 (${p1Val.toFixed(2)}) + P2 (${p2Val.toFixed(2)}) = ${round2(p1Val + p2Val).toFixed(2)}`;
+                            })()}
+                          </div>
+                        )}
                       </div>
 
                       <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">

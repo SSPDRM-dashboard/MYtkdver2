@@ -24,6 +24,7 @@ interface PoomsaeScreenViewProps {
   winnerDisplaySeconds?: number;
   showFinalScore?: boolean;
   showJudgeBreakdown?: boolean;
+  poomsaeCount?: 1 | 2;
   blueScoreSummary?: PoomsaeSideScoreSummary | null;
   redScoreSummary?: PoomsaeSideScoreSummary | null;
 }
@@ -154,7 +155,7 @@ function PoomsaeJudgeBreakdownTable({
   return (
     <div
       className={cn(
-        'w-full max-w-2xl xl:max-w-3xl px-2 sm:px-3 py-2 sm:py-2.5 lg:py-3 rounded-xl border-2 shadow-[0_8px_28px_rgba(0,0,0,0.5)] shrink-0',
+        'w-full max-w-2xl xl:max-w-3xl px-2 sm:px-3 py-1.5 sm:py-2 lg:py-2.5 rounded-xl border-2 shadow-[0_8px_28px_rgba(0,0,0,0.5)] shrink-0',
         variant === 'blue'
           ? 'bg-[#0354b8]/95 border-cyan-300/65'
           : 'bg-[#a81119]/95 border-red-300/65'
@@ -175,7 +176,7 @@ function PoomsaeJudgeBreakdownTable({
           <div
             key={`hdr-${item.judgeNumber}`}
             className={cn(
-              'h-8 sm:h-10 lg:h-11 px-1.5 rounded-[6px] bg-gradient-to-b from-[#fde047] via-[#facc15] to-[#eab308] border border-amber-200/80 shadow-[0_2px_4px_rgba(0,0,0,0.45)] flex items-center justify-center gap-1 text-slate-950 font-black tracking-tight leading-none whitespace-nowrap overflow-hidden',
+              'h-7 sm:h-9 lg:h-10 px-1.5 rounded-[6px] bg-gradient-to-b from-[#fde047] via-[#facc15] to-[#eab308] border border-amber-200/80 shadow-[0_2px_4px_rgba(0,0,0,0.45)] flex items-center justify-center gap-1 text-slate-950 font-black tracking-tight leading-none whitespace-nowrap overflow-hidden',
               isSevenJudges ? 'text-[10px] sm:text-xs md:text-sm lg:text-base' : 'text-xs sm:text-base md:text-lg lg:text-xl'
             )}
           >
@@ -194,8 +195,8 @@ function PoomsaeJudgeBreakdownTable({
           <div
             key={`acc-${item.judgeNumber}`}
             className={cn(
-              'h-10 sm:h-12 md:h-14 lg:h-16 px-1.5 rounded-[6px] flex items-center justify-center font-black tabular-nums leading-none shadow-[inset_0_1px_2px_rgba(0,0,0,0.14)]',
-              isSevenJudges ? 'text-base sm:text-xl md:text-2xl lg:text-3xl' : 'text-xl sm:text-3xl md:text-4xl lg:text-[2.5rem]',
+              'h-9 sm:h-11 md:h-12 lg:h-14 px-1.5 rounded-[6px] flex items-center justify-center font-black tabular-nums leading-none shadow-[inset_0_1px_2px_rgba(0,0,0,0.14)]',
+              isSevenJudges ? 'text-base sm:text-xl md:text-2xl lg:text-3xl' : 'text-xl sm:text-3xl md:text-4xl lg:text-[2.25rem]',
               !item.submitted
                 ? 'bg-white/80 text-slate-400'
                 : item.droppedAccuracy
@@ -212,8 +213,8 @@ function PoomsaeJudgeBreakdownTable({
           <div
             key={`pres-${item.judgeNumber}`}
             className={cn(
-              'h-10 sm:h-12 md:h-14 lg:h-16 px-1.5 rounded-[6px] flex items-center justify-center font-black tabular-nums leading-none shadow-[inset_0_1px_2px_rgba(0,0,0,0.14)]',
-              isSevenJudges ? 'text-base sm:text-xl md:text-2xl lg:text-3xl' : 'text-xl sm:text-3xl md:text-4xl lg:text-[2.5rem]',
+              'h-9 sm:h-11 md:h-12 lg:h-14 px-1.5 rounded-[6px] flex items-center justify-center font-black tabular-nums leading-none shadow-[inset_0_1px_2px_rgba(0,0,0,0.14)]',
+              isSevenJudges ? 'text-base sm:text-xl md:text-2xl lg:text-3xl' : 'text-xl sm:text-3xl md:text-4xl lg:text-[2.25rem]',
               !item.submitted
                 ? 'bg-white/80 text-slate-400'
                 : item.droppedPresentation
@@ -248,9 +249,12 @@ export const PoomsaeScreenView: React.FC<PoomsaeScreenViewProps> = ({
   winnerDisplaySeconds = 5,
   showFinalScore = false,
   showJudgeBreakdown = true,
+  poomsaeCount,
   blueScoreSummary = null,
   redScoreSummary = null
 }) => {
+  const effectivePoomsaeCount: 1 | 2 =
+    poomsaeCount ?? blueScoreSummary?.poomsaeCount ?? redScoreSummary?.poomsaeCount ?? 2;
   const showBreakdownTable = showFinalScore && showJudgeBreakdown !== false;
   const containerRef = useRef<HTMLDivElement>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -786,7 +790,7 @@ export const PoomsaeScreenView: React.FC<PoomsaeScreenViewProps> = ({
                 effectiveSel.boutKey === currentBoutKeySel ||
                 Boolean(current?.bout && effectiveSel.boutKey.endsWith(`_${current.bout}`)));
             const p1 = isSelValid ? cleanText(effectiveSel?.poomsae1) : '';
-            const p2 = isSelValid ? cleanText(effectiveSel?.poomsae2) : '';
+            const p2 = effectivePoomsaeCount === 2 && isSelValid ? cleanText(effectiveSel?.poomsae2) : '';
             if (!p1 && !p2) return null;
             return (
               <div className="mt-1.5 sm:mt-2 px-4 sm:px-7 py-1.5 sm:py-2 bg-[#060f24]/92 border border-cyan-300/60 shadow-[0_8px_32px_rgba(0,0,0,0.75),0_0_22px_rgba(34,211,238,0.25)] backdrop-blur-md flex flex-col items-center justify-center gap-1 text-center"
@@ -827,10 +831,10 @@ export const PoomsaeScreenView: React.FC<PoomsaeScreenViewProps> = ({
           className={cn(
             'relative flex flex-col items-center justify-center px-3 sm:px-6 text-center overflow-hidden',
             showBreakdownTable
-              ? 'pt-24 pb-16 sm:pt-28 sm:pb-20'
+              ? 'pt-20 pb-14 sm:pt-24 sm:pb-16'
               : showFinalScore
-                ? 'pt-28 pb-18 sm:pt-36 sm:pb-22'
-                : 'pt-36 pb-20 sm:pt-44 sm:pb-24'
+                ? 'pt-28 pb-16 sm:pt-36 sm:pb-18'
+                : 'pt-36 pb-16 sm:pt-44 sm:pb-20'
           )}
           style={{
             background:
@@ -918,61 +922,61 @@ export const PoomsaeScreenView: React.FC<PoomsaeScreenViewProps> = ({
               <div
                 className={cn(
                   'relative flex items-center justify-center px-6 sm:px-10 bg-gradient-to-b from-[#031538]/95 via-[#052359]/90 to-[#020d26]/95 border-2 border-cyan-400/80 shadow-[0_0_32px_rgba(34,211,238,0.4),inset_0_0_22px_rgba(14,165,233,0.28)]',
-                  showBreakdownTable
-                    ? 'min-h-[4.75rem] sm:min-h-[6rem] md:min-h-[7.25rem] lg:min-h-[8.5rem] py-2.5'
-                    : showFinalScore
-                      ? 'min-h-[6rem] sm:min-h-[7.5rem] md:min-h-[9rem] lg:min-h-[10.5rem] py-3'
-                      : 'min-h-[6.5rem] sm:min-h-[7.5rem] md:min-h-[9.5rem] lg:min-h-[10.5rem] py-3'
-                )}
-                style={{
-                  clipPath: 'polygon(4% 0%, 96% 0%, 100% 22%, 100% 78%, 96% 100%, 4% 100%, 0% 78%, 0% 22%)'
-                }}
-              >
-                <h2
-                  className={cn(
-                    'font-black italic text-white uppercase tracking-wide break-words whitespace-normal leading-tight drop-shadow-[0_4px_12px_rgba(0,0,0,0.8)]',
                     showBreakdownTable
-                      ? (blueName || '').length > 36
-                        ? 'text-base sm:text-xl md:text-2xl lg:text-3xl'
-                        : (blueName || '').length > 22
-                          ? 'text-lg sm:text-2xl md:text-3xl lg:text-4xl'
-                          : 'text-xl sm:text-3xl md:text-4xl lg:text-5xl xl:text-[3.35rem]'
-                      : (blueName || '').length > 36
-                        ? 'text-base sm:text-xl md:text-2xl lg:text-3xl'
-                        : (blueName || '').length > 22
-                          ? 'text-lg sm:text-2xl md:text-3xl lg:text-4xl'
-                          : 'text-2xl sm:text-4xl md:text-5xl lg:text-[3.25rem]'
+                      ? 'min-h-[4.25rem] sm:min-h-[5.25rem] md:min-h-[6.25rem] lg:min-h-[7rem] py-2'
+                      : showFinalScore
+                        ? 'min-h-[6rem] sm:min-h-[7.5rem] md:min-h-[9rem] lg:min-h-[10.5rem] py-3'
+                        : 'min-h-[6.5rem] sm:min-h-[7.5rem] md:min-h-[9.5rem] lg:min-h-[10.5rem] py-3'
                   )}
+                  style={{
+                    clipPath: 'polygon(4% 0%, 96% 0%, 100% 22%, 100% 78%, 96% 100%, 4% 100%, 0% 78%, 0% 22%)'
+                  }}
                 >
-                  {blueName || (hasActiveMatch ? '---' : 'READY')}
-                </h2>
-              </div>
-            </div>
-
-            {/* Poomsae Screen 2: Clean Official Final Score Display + Judge Breakdown Table */}
-            {showFinalScore && hasActiveMatch && (
-              <>
-                <div className="w-full max-w-lg sm:max-w-xl lg:max-w-2xl px-1 shrink-0">
-                  <div
+                  <h2
                     className={cn(
-                      'px-6 bg-[#020d26]/92 border-2 border-cyan-300/80 shadow-[0_0_28px_rgba(34,211,238,0.35)] flex flex-col items-center justify-center',
-                      showBreakdownTable ? 'py-2 sm:py-2.5 lg:py-3' : 'py-3 sm:py-4'
+                      'font-black italic text-white uppercase tracking-wide break-words whitespace-normal leading-tight drop-shadow-[0_4px_12px_rgba(0,0,0,0.8)]',
+                      showBreakdownTable
+                        ? (blueName || '').length > 36
+                          ? 'text-base sm:text-xl md:text-2xl lg:text-3xl'
+                          : (blueName || '').length > 22
+                            ? 'text-lg sm:text-2xl md:text-3xl lg:text-4xl'
+                            : 'text-xl sm:text-3xl md:text-4xl lg:text-5xl xl:text-[3.35rem]'
+                        : (blueName || '').length > 36
+                          ? 'text-base sm:text-xl md:text-2xl lg:text-3xl'
+                          : (blueName || '').length > 22
+                            ? 'text-lg sm:text-2xl md:text-3xl lg:text-4xl'
+                            : 'text-2xl sm:text-4xl md:text-5xl lg:text-[3.25rem]'
                     )}
-                    style={{
-                      clipPath: 'polygon(6% 0%, 94% 0%, 100% 28%, 100% 72%, 94% 100%, 6% 100%, 0% 72%, 0% 28%)'
-                    }}
                   >
-                    <span className="text-xs sm:text-sm md:text-base font-black uppercase tracking-[0.24em] text-cyan-300">
-                      Final Score
-                    </span>
-                    <span
+                    {blueName || (hasActiveMatch ? '---' : 'READY')}
+                  </h2>
+                </div>
+              </div>
+
+              {/* Poomsae Screen 2: Clean Official Final Score Display + Judge Breakdown Table */}
+              {showFinalScore && hasActiveMatch && (
+                <>
+                  <div className="w-full max-w-lg sm:max-w-xl lg:max-w-2xl px-1 shrink-0">
+                    <div
                       className={cn(
-                        'font-mono font-black text-white tabular-nums tracking-tight leading-none mt-1 drop-shadow-[0_3px_12px_rgba(0,0,0,0.8)]',
-                        showBreakdownTable
-                          ? 'text-3xl sm:text-5xl md:text-6xl lg:text-[4.25rem] xl:text-[4.75rem]'
-                          : 'text-4xl sm:text-6xl md:text-7xl xl:text-[5.25rem]'
+                        'px-6 bg-[#020d26]/92 border-2 border-cyan-300/80 shadow-[0_0_28px_rgba(34,211,238,0.35)] flex flex-col items-center justify-center',
+                        showBreakdownTable ? 'py-1.5 sm:py-2 lg:py-2.5' : 'py-3 sm:py-4'
                       )}
+                      style={{
+                        clipPath: 'polygon(6% 0%, 94% 0%, 100% 28%, 100% 72%, 94% 100%, 6% 100%, 0% 72%, 0% 28%)'
+                      }}
                     >
+                      <span className="text-xs sm:text-sm md:text-base font-black uppercase tracking-[0.24em] text-cyan-300">
+                        Final Score
+                      </span>
+                      <span
+                        className={cn(
+                          'font-mono font-black text-white tabular-nums tracking-tight leading-none mt-1 drop-shadow-[0_3px_12px_rgba(0,0,0,0.8)]',
+                          showBreakdownTable
+                            ? 'text-3xl sm:text-5xl md:text-5xl lg:text-[3.75rem] xl:text-[4.25rem]'
+                            : 'text-4xl sm:text-6xl md:text-7xl xl:text-[5.25rem]'
+                        )}
+                      >
                       {blueScoreSummary?.finalTotal !== null && blueScoreSummary?.finalTotal !== undefined
                         ? formatPoomsaeScore(blueScoreSummary.finalTotal)
                         : '-.--'}
@@ -996,14 +1000,21 @@ export const PoomsaeScreenView: React.FC<PoomsaeScreenViewProps> = ({
                           </div>
                         </div>
                       )}
-                    {blueScoreSummary?.p1Total !== null &&
-                      blueScoreSummary?.p1Total !== undefined &&
-                      blueScoreSummary?.p2Total !== null &&
-                      blueScoreSummary?.p2Total !== undefined && (
-                        <div className="mt-1 flex items-center gap-2.5 text-xs sm:text-sm md:text-base font-mono font-bold text-cyan-200/90 tabular-nums">
-                          <span>P1: {formatPoomsaeScore(blueScoreSummary.p1Total)}</span>
-                          <span aria-hidden="true">·</span>
-                          <span>P2: {formatPoomsaeScore(blueScoreSummary.p2Total)}</span>
+                    {effectivePoomsaeCount === 2 &&
+                      ((blueScoreSummary?.p1Total !== null && blueScoreSummary?.p1Total !== undefined) ||
+                        (blueScoreSummary?.p2Total !== null && blueScoreSummary?.p2Total !== undefined)) && (
+                        <div className="mt-1 flex items-center gap-2 text-xs sm:text-sm md:text-base font-mono font-bold text-cyan-200/90 tabular-nums">
+                          <span>
+                            P1: {blueScoreSummary?.p1Total !== null && blueScoreSummary?.p1Total !== undefined
+                              ? formatPoomsaeScore(blueScoreSummary.p1Total)
+                              : '-.--'}
+                          </span>
+                          <span aria-hidden="true">+</span>
+                          <span>
+                            P2: {blueScoreSummary?.p2Total !== null && blueScoreSummary?.p2Total !== undefined
+                              ? formatPoomsaeScore(blueScoreSummary.p2Total)
+                              : '-.--'}
+                          </span>
                         </div>
                       )}
                   </div>
@@ -1025,10 +1036,10 @@ export const PoomsaeScreenView: React.FC<PoomsaeScreenViewProps> = ({
             className={cn(
               'relative flex flex-col items-center justify-center px-3 sm:px-6 text-center overflow-hidden',
               showBreakdownTable
-                ? 'pt-24 pb-16 sm:pt-28 sm:pb-20'
+                ? 'pt-20 pb-14 sm:pt-24 sm:pb-16'
                 : showFinalScore
-                  ? 'pt-28 pb-18 sm:pt-36 sm:pb-22'
-                  : 'pt-36 pb-20 sm:pt-44 sm:pb-24'
+                  ? 'pt-28 pb-16 sm:pt-36 sm:pb-18'
+                  : 'pt-36 pb-16 sm:pt-44 sm:pb-20'
             )}
             style={{
               background:
@@ -1117,7 +1128,7 @@ export const PoomsaeScreenView: React.FC<PoomsaeScreenViewProps> = ({
                   className={cn(
                     'relative flex items-center justify-center px-6 sm:px-10 bg-gradient-to-b from-[#3d0307]/95 via-[#68070e]/90 to-[#240103]/95 border-2 border-red-400/80 shadow-[0_0_32px_rgba(248,113,113,0.4),inset_0_0_22px_rgba(239,68,68,0.28)]',
                     showBreakdownTable
-                      ? 'min-h-[4.75rem] sm:min-h-[6rem] md:min-h-[7.25rem] lg:min-h-[8.5rem] py-2.5'
+                      ? 'min-h-[4.25rem] sm:min-h-[5.25rem] md:min-h-[6.25rem] lg:min-h-[7rem] py-2'
                       : showFinalScore
                         ? 'min-h-[6rem] sm:min-h-[7.5rem] md:min-h-[9rem] lg:min-h-[10.5rem] py-3'
                         : 'min-h-[6.5rem] sm:min-h-[7.5rem] md:min-h-[9.5rem] lg:min-h-[10.5rem] py-3'
@@ -1154,7 +1165,7 @@ export const PoomsaeScreenView: React.FC<PoomsaeScreenViewProps> = ({
                     <div
                       className={cn(
                         'px-6 bg-[#240103]/92 border-2 border-red-300/80 shadow-[0_0_28px_rgba(248,113,113,0.35)] flex flex-col items-center justify-center',
-                        showBreakdownTable ? 'py-2 sm:py-2.5 lg:py-3' : 'py-3 sm:py-4'
+                        showBreakdownTable ? 'py-1.5 sm:py-2 lg:py-2.5' : 'py-3 sm:py-4'
                       )}
                       style={{
                         clipPath: 'polygon(6% 0%, 94% 0%, 100% 28%, 100% 72%, 94% 100%, 6% 100%, 0% 72%, 0% 28%)'
@@ -1167,7 +1178,7 @@ export const PoomsaeScreenView: React.FC<PoomsaeScreenViewProps> = ({
                         className={cn(
                           'font-mono font-black text-white tabular-nums tracking-tight leading-none mt-1 drop-shadow-[0_3px_12px_rgba(0,0,0,0.8)]',
                           showBreakdownTable
-                            ? 'text-3xl sm:text-5xl md:text-6xl lg:text-[4.25rem] xl:text-[4.75rem]'
+                            ? 'text-3xl sm:text-5xl md:text-5xl lg:text-[3.75rem] xl:text-[4.25rem]'
                             : 'text-4xl sm:text-6xl md:text-7xl xl:text-[5.25rem]'
                         )}
                       >
@@ -1194,14 +1205,21 @@ export const PoomsaeScreenView: React.FC<PoomsaeScreenViewProps> = ({
                             </div>
                           </div>
                         )}
-                      {redScoreSummary?.p1Total !== null &&
-                        redScoreSummary?.p1Total !== undefined &&
-                        redScoreSummary?.p2Total !== null &&
-                        redScoreSummary?.p2Total !== undefined && (
-                          <div className="mt-1 flex items-center gap-2.5 text-xs sm:text-sm md:text-base font-mono font-bold text-red-200/90 tabular-nums">
-                            <span>P1: {formatPoomsaeScore(redScoreSummary.p1Total)}</span>
-                            <span aria-hidden="true">·</span>
-                            <span>P2: {formatPoomsaeScore(redScoreSummary.p2Total)}</span>
+                      {effectivePoomsaeCount === 2 &&
+                        ((redScoreSummary?.p1Total !== null && redScoreSummary?.p1Total !== undefined) ||
+                          (redScoreSummary?.p2Total !== null && redScoreSummary?.p2Total !== undefined)) && (
+                          <div className="mt-1 flex items-center gap-2 text-xs sm:text-sm md:text-base font-mono font-bold text-red-200/90 tabular-nums">
+                            <span>
+                              P1: {redScoreSummary?.p1Total !== null && redScoreSummary?.p1Total !== undefined
+                                ? formatPoomsaeScore(redScoreSummary.p1Total)
+                                : '-.--'}
+                            </span>
+                            <span aria-hidden="true">+</span>
+                            <span>
+                              P2: {redScoreSummary?.p2Total !== null && redScoreSummary?.p2Total !== undefined
+                                ? formatPoomsaeScore(redScoreSummary.p2Total)
+                                : '-.--'}
+                            </span>
                           </div>
                         )}
                     </div>
@@ -1230,21 +1248,21 @@ export const PoomsaeScreenView: React.FC<PoomsaeScreenViewProps> = ({
         <div className="absolute bottom-0 left-1/2 -translate-x-1/2 z-30 pointer-events-none">
           <div
             className={cn(
-              'px-8 sm:px-14 md:px-16 py-2 sm:py-3 bg-[#060f24]/95 border-x-2 border-t-2 flex items-center justify-center gap-2.5 sm:gap-3.5 transition-colors',
+              'px-4 sm:px-6 md:px-7 py-1 sm:py-1.5 bg-[#060f24]/95 border-x-2 border-t-2 flex items-center justify-center gap-1.5 sm:gap-2 transition-colors',
               isTimerExpired
-                ? 'border-red-400/90 shadow-[0_-6px_30px_rgba(239,68,68,0.45),0_0_24px_rgba(239,68,68,0.35)]'
+                ? 'border-red-400/90 shadow-[0_-4px_20px_rgba(239,68,68,0.45),0_0_16px_rgba(239,68,68,0.35)]'
                 : isTimerRunning
-                  ? 'border-emerald-400/85 shadow-[0_-6px_30px_rgba(16,185,129,0.35),0_0_24px_rgba(34,211,238,0.28)]'
-                  : 'border-cyan-400/75 shadow-[0_-6px_28px_rgba(0,0,0,0.85),0_0_20px_rgba(34,211,238,0.22)]'
+                  ? 'border-emerald-400/85 shadow-[0_-4px_20px_rgba(16,185,129,0.35),0_0_16px_rgba(34,211,238,0.28)]'
+                  : 'border-cyan-400/75 shadow-[0_-4px_18px_rgba(0,0,0,0.85),0_0_14px_rgba(34,211,238,0.22)]'
             )}
             style={{
-              clipPath: 'polygon(10% 0%, 90% 0%, 100% 100%, 0% 100%)'
+              clipPath: 'polygon(8% 0%, 92% 0%, 100% 100%, 0% 100%)'
             }}
           >
             <Clock
-              size={22}
+              size={14}
               className={cn(
-                'hidden sm:block shrink-0',
+                'hidden sm:block shrink-0 w-3.5 h-3.5 sm:w-4 sm:h-4',
                 isTimerExpired
                   ? 'text-red-400 animate-pulse'
                   : isTimerRunning
@@ -1254,7 +1272,7 @@ export const PoomsaeScreenView: React.FC<PoomsaeScreenViewProps> = ({
             />
             <span
               className={cn(
-                'font-mono text-2xl sm:text-4xl md:text-5xl font-black tabular-nums tracking-[0.08em] leading-none whitespace-nowrap drop-shadow-[0_3px_12px_rgba(0,0,0,0.85)]',
+                'font-mono text-base sm:text-xl md:text-2xl font-black tabular-nums tracking-[0.06em] leading-none whitespace-nowrap drop-shadow-[0_2px_8px_rgba(0,0,0,0.85)]',
                 isTimerExpired
                   ? 'text-red-400 animate-pulse'
                   : isTimerRunning

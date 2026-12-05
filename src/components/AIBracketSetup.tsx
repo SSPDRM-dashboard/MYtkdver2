@@ -20,8 +20,8 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { MatchData, BoutMapping, EventData, RingStatus } from '../types';
-import { cn, normalizeBoutNumber, formatBoutNumber, isBoutMatch, normalizeBoutWithRing, getBoutNumber } from '../lib/utils';
-import { collection, addDoc, serverTimestamp, setDoc, doc } from 'firebase/firestore';
+import { cn, normalizeBoutNumber, formatBoutNumber, isBoutMatch, normalizeBoutWithRing, getBoutNumber, extractWinnerOfBout } from '../lib/utils';
+import { collection, addDoc, serverTimestamp, setDoc, doc, getDocs, query, where, deleteDoc } from 'firebase/firestore';
 import { handleGlobalQuotaTrigger, isFirestoreQuotaExceeded } from '../App';
 import { db } from '../firebase';
 import { syncToGoogleSheets } from '../services/googleSheets';
@@ -265,18 +265,333 @@ export function AIBracketSetup({
   const [isProcessing, setIsProcessing] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [bulkTargetRing, setBulkTargetRing] = useState<number | 'auto'>('auto');
   const availableRings = rings.filter(r => !r.isDeleted && r.ringNumber <= 12);
 
+  const resolveRingFromBout = (bout: string | number, targetRingOverride?: number | 'auto'): number => {
+    const activeBulk = targetRingOverride !== undefined ? targetRingOverride : bulkTargetRing;
+    if (activeBulk !== 'auto') return Number(activeBulk);
+    const boutStr = (bout || '').toString().trim().toUpperCase();
+    const boutNum = parseInt(boutStr.replace(/[^0-9]/g, ''));
+    if (!isNaN(boutNum) && boutNum >= 1000) {
+      const calcRing = Math.floor(boutNum / 1000);
+      if (calcRing >= 1 && calcRing <= 12) return calcRing;
+    }
+    const prefix = boutStr.charAt(0);
+    if (prefix >= 'A' && prefix <= 'L') {
+      return prefix.charCodeAt(0) - 'A'.charCodeAt(0) + 1;
+    }
+    return 1;
+  };
+
+  const isPlaceholderPlayer = (name?: string | null): boolean => {
+    if (!name) return true;
+    const u = name.trim().toUpperCase();
+    if (!u || u === '-' || u === '---' || u === 'TBD' || u === 'WINNER' || u === 'NEW COMPETITOR') return true;
+    if (extractWinnerOfBout(u)) return true;
+    if (/^(?:WINNER|WINN|WINNR)\b/i.test(u)) return true;
+    if (/^[A-L]?\d+[A-Z]*$/.test(u)) return true;
+    return false;
+  };
+
+  const isPlaceholderClubName = (club?: string | null): boolean => {
+    if (!club) return true;
+    const u = club.trim().toUpperCase();
+    return (
+      !u ||
+      u === '-' ||
+      u === '---' ||
+      u === 'CLUB A' ||
+      u === 'CLUB B' ||
+      /^(?:BLUE|RED)\s*CLUB[A-Z0-9]*$/i.test(u)
+    );
+  };
+
+  const sortByBoutCode = (aVal: string | number, bVal: string | number) => {
+    const parseBout = (bout: string | number) => {
+      let s = (bout || '').toString().replace(/\s+/g, '').toUpperCase();
+      s = s.replace(/^([A-L])O+(\d+)([A-Z]*)$/, '$10$2$3');
+      if (/^[A-Z]/.test(s)) return s;
+      const parsed = parseInt(s.replace(/[^0-9]/g, ''));
+      return isNaN(parsed) ? s : parsed;
+    };
+    const valA = parseBout(aVal || '');
+    const valB = parseBout(bVal || '');
+    if (typeof valA === 'number' && typeof valB === 'number') {
+      if (valA !== valB) return valA - valB;
+    } else if (typeof valA === 'string' && typeof valB === 'string') {
+      if (valA !== valB) return valA.localeCompare(valB, undefined, { numeric: true, sensitivity: 'base' });
+    } else if (typeof valA === 'number') return -1;
+    else return 1;
+    return 0;
+  };
+
+  const reconcileBracketPreview = (
+    rawResult: { matches?: any[]; mappings?: any[] },
+    targetRingOverride?: number | 'auto',
+    poomsaeOverride?: boolean
+  ) => {
+    const activePoomsae = poomsaeOverride !== undefined ? poomsaeOverride : isPoomsaeMode;
+    const rawMatches = Array.isArray(rawResult?.matches) ? rawResult.matches : [];
+    const rawMappings = Array.isArray(rawResult?.mappings) ? rawResult.mappings : [];
+
+    const normalizedMatchesRaw: MatchData[] = rawMatches
+      .map((m: any) => {
+        const rawBout = (m.bout || '').toString().replace(/\s+/g, '').toUpperCase().replace(/^([A-L])O+(\d+)([A-Z]*)$/, '$10$2$3');
+        if (!rawBout) return null;
+
+        const inferredRing = (targetRingOverride !== undefined ? targetRingOverride : bulkTargetRing) !== 'auto'
+          ? Number(targetRingOverride !== undefined ? targetRingOverride : bulkTargetRing)
+          : (m.ring && Number(m.ring) >= 1 && Number(m.ring) <= 12
+              ? Number(m.ring)
+              : resolveRingFromBout(rawBout, 'auto'));
+
+        let finalCategory = (m.category || '').toString().toUpperCase().trim();
+        if (activePoomsae && !finalCategory.includes('INDIVIDUAL POOMSAE')) {
+          finalCategory = finalCategory ? `${finalCategory} (INDIVIDUAL POOMSAE)` : 'INDIVIDUAL POOMSAE';
+        }
+
+        const rawBlueName = (m.blue_name || '').toString().toUpperCase();
+        const rawBlueClub = (m.blue_club || '').toString().toUpperCase();
+        const rawRedName = activePoomsae ? '' : (m.red_name || '').toString().toUpperCase();
+        const rawRedClub = activePoomsae ? '' : (m.red_club || '').toString().toUpperCase();
+
+        const blueParsed = extractNameAndClub(rawBlueName, rawBlueClub);
+        const redParsed = extractNameAndClub(rawRedName, rawRedClub);
+
+        const blueWinnerRef = extractWinnerOfBout(blueParsed.cleanName);
+        const redWinnerRef = extractWinnerOfBout(redParsed.cleanName);
+
+        const finalBlueName = blueWinnerRef
+          ? `WINNER OF ${formatBoutNumber(inferredRing, blueWinnerRef, boutNumberingMode)}`
+          : blueParsed.cleanName;
+        const finalRedName = activePoomsae
+          ? ''
+          : (redWinnerRef
+              ? `WINNER OF ${formatBoutNumber(inferredRing, redWinnerRef, boutNumberingMode)}`
+              : redParsed.cleanName);
+
+        const finalBlueClub = (blueWinnerRef || isPlaceholderPlayer(finalBlueName)) && isPlaceholderClubName(blueParsed.cleanClub)
+          ? ''
+          : (isPlaceholderClubName(blueParsed.cleanClub) ? '' : blueParsed.cleanClub);
+        const finalRedClub = activePoomsae
+          ? ''
+          : ((redWinnerRef || isPlaceholderPlayer(finalRedName)) && isPlaceholderClubName(redParsed.cleanClub)
+              ? ''
+              : (isPlaceholderClubName(redParsed.cleanClub) ? '' : redParsed.cleanClub));
+
+        return {
+          ...m,
+          ring: inferredRing,
+          blue_name: finalBlueName,
+          blue_club: finalBlueClub,
+          red_name: finalRedName,
+          red_club: finalRedClub,
+          category: finalCategory,
+          bout: rawBout,
+          privacy_mode: Boolean(m.privacy_mode),
+          is_poomsae_solo: activePoomsae,
+          eventId: currentEventId || m.eventId
+        } as MatchData;
+      })
+      .filter((m): m is MatchData => Boolean(m && m.bout));
+
+    // Deduplicate matches by (ring, normalizedBout, category) merging strongest player/club data
+    const dedupedMatches: MatchData[] = [];
+    const normCat = (c?: string) => (c || '').toUpperCase().replace(/[^A-Z0-9]/g, '').trim();
+
+    normalizedMatchesRaw.forEach((m) => {
+      const mNormBout = normalizeBoutWithRing(m.bout, m.ring || 1, m.originalRing);
+      const mCatKey = normCat(m.category);
+      const existingIdx = dedupedMatches.findIndex((em) => {
+        const emNormBout = normalizeBoutWithRing(em.bout, em.ring || 1, em.originalRing);
+        if (em.ring !== m.ring || emNormBout !== mNormBout) return false;
+        const emCatKey = normCat(em.category);
+        return !emCatKey || !mCatKey || emCatKey === mCatKey;
+      });
+
+      if (existingIdx === -1) {
+        dedupedMatches.push(m);
+      } else {
+        const existing = dedupedMatches[existingIdx];
+        const pickName = (a: string, b: string) => {
+          if (!isPlaceholderPlayer(a)) return a;
+          if (!isPlaceholderPlayer(b)) return b;
+          if (extractWinnerOfBout(a)) return a;
+          if (extractWinnerOfBout(b)) return b;
+          return a || b;
+        };
+        const pickClub = (a: string, b: string) => {
+          if (!isPlaceholderClubName(a)) return a;
+          if (!isPlaceholderClubName(b)) return b;
+          return '';
+        };
+        dedupedMatches[existingIdx] = {
+          ...existing,
+          category: existing.category || m.category,
+          blue_name: pickName(existing.blue_name, m.blue_name),
+          blue_club: pickClub(existing.blue_club, m.blue_club),
+          red_name: pickName(existing.red_name, m.red_name),
+          red_club: pickClub(existing.red_club, m.red_club),
+        };
+      }
+    });
+
+    if (activePoomsae) {
+      dedupedMatches.sort((a, b) => sortByBoutCode(a.bout, b.bout));
+      return { matches: dedupedMatches, mappings: [] as Partial<BoutMapping>[] };
+    }
+
+    // Build and reconcile mappings bidirectionally with matches
+    const normalizedMappings: Partial<BoutMapping>[] = [];
+    const upsertMapping = (candidate: Partial<BoutMapping>) => {
+      const src = (candidate.sourceBout || '').toString().replace(/\s+/g, '').toUpperCase().replace(/^([A-L])O+(\d+)([A-Z]*)$/, '$10$2$3');
+      const nxt = (candidate.nextBout || '').toString().replace(/\s+/g, '').toUpperCase().replace(/^([A-L])O+(\d+)([A-Z]*)$/, '$10$2$3');
+      if (!src || !nxt || isBoutMatch(src, nxt)) return;
+
+      const rawSlot = (candidate.slot || '').toString().toLowerCase().trim();
+      const slotNormalized: 'Chung' | 'Hong' = (rawSlot.includes('red') || rawSlot.includes('hong')) ? 'Hong' : 'Chung';
+
+      const srcMatch = dedupedMatches.find(m => isBoutMatch(m.bout, src));
+      const nxtMatch = dedupedMatches.find(m => isBoutMatch(m.bout, nxt));
+      const ringNum = nxtMatch?.ring || srcMatch?.ring || resolveRingFromBout(src, targetRingOverride);
+
+      let resolvedCat = (candidate.categoryName || '').toString().toUpperCase().trim();
+      if (!resolvedCat || resolvedCat === 'AUTO-EXTRACTED' || resolvedCat === 'AUTO-EXTRACTED FROM FILE') {
+        resolvedCat = (nxtMatch?.category || srcMatch?.category || '').toUpperCase().trim();
+      }
+
+      const srcNorm = normalizeBoutWithRing(src, ringNum);
+      const nxtNorm = normalizeBoutWithRing(nxt, ringNum);
+
+      const existingIdx = normalizedMappings.findIndex(existing => {
+        const exSrcNorm = normalizeBoutWithRing(existing.sourceBout || '', ringNum);
+        const exNxtNorm = normalizeBoutWithRing(existing.nextBout || '', ringNum);
+        const exCat = normCat(existing.categoryName);
+        const newCat = normCat(resolvedCat);
+        const catCompatible = !exCat || !newCat || exCat === newCat;
+        return exSrcNorm === srcNorm && exNxtNorm === nxtNorm && existing.slot === slotNormalized && catCompatible;
+      });
+
+      const formattedSrc = formatBoutNumber(ringNum, src, boutNumberingMode);
+      const formattedNxt = formatBoutNumber(ringNum, nxt, boutNumberingMode);
+
+      if (existingIdx === -1) {
+        normalizedMappings.push({
+          ...candidate,
+          sourceBout: formattedSrc,
+          nextBout: formattedNxt,
+          slot: slotNormalized,
+          categoryName: resolvedCat
+        });
+      } else if (!normalizedMappings[existingIdx].categoryName && resolvedCat) {
+        normalizedMappings[existingIdx] = {
+          ...normalizedMappings[existingIdx],
+          categoryName: resolvedCat
+        };
+      }
+    };
+
+    rawMappings.forEach(m => upsertMapping(m));
+
+    // Direction 1: Discover missing mappings from "WINNER OF <src>" placeholders inside matches
+    dedupedMatches.forEach(m => {
+      const blueSrc = extractWinnerOfBout(m.blue_name);
+      if (blueSrc) {
+        upsertMapping({
+          sourceBout: blueSrc,
+          nextBout: m.bout.toString(),
+          slot: 'Chung',
+          categoryName: m.category
+        });
+      }
+      const redSrc = extractWinnerOfBout(m.red_name);
+      if (redSrc) {
+        upsertMapping({
+          sourceBout: redSrc,
+          nextBout: m.bout.toString(),
+          slot: 'Hong',
+          categoryName: m.category
+        });
+      }
+    });
+
+    // Direction 2: Ensure every mapping's nextBout exists in matches with clean "WINNER OF <source>" placeholders
+    normalizedMappings.forEach(mapping => {
+      const src = mapping.sourceBout || '';
+      const nxt = mapping.nextBout || '';
+      if (!src || !nxt) return;
+
+      const srcMatch = dedupedMatches.find(m => isBoutMatch(m.bout, src));
+      const ringNum = srcMatch?.ring || resolveRingFromBout(nxt, targetRingOverride);
+      const placeholderStr = `WINNER OF ${formatBoutNumber(ringNum, src, boutNumberingMode)}`;
+
+      let nxtMatch = dedupedMatches.find(m => {
+        if (!isBoutMatch(m.bout, nxt)) return false;
+        const mCat = normCat(m.category);
+        const mapCat = normCat(mapping.categoryName);
+        return !mCat || !mapCat || mCat === mapCat;
+      });
+
+      if (!nxtMatch) {
+        nxtMatch = {
+          ring: ringNum,
+          bout: formatBoutNumber(ringNum, nxt, boutNumberingMode),
+          category: (mapping.categoryName || srcMatch?.category || '').toUpperCase().trim(),
+          blue_name: '',
+          blue_club: '',
+          red_name: '',
+          red_club: '',
+          privacy_mode: false,
+          is_poomsae_solo: false,
+          eventId: currentEventId || undefined
+        };
+        dedupedMatches.push(nxtMatch);
+      }
+
+      if (mapping.slot === 'Chung') {
+        if (isPlaceholderPlayer(nxtMatch.blue_name)) {
+          nxtMatch.blue_name = placeholderStr;
+          if (isPlaceholderClubName(nxtMatch.blue_club)) nxtMatch.blue_club = '';
+        }
+      } else {
+        if (isPlaceholderPlayer(nxtMatch.red_name)) {
+          nxtMatch.red_name = placeholderStr;
+          if (isPlaceholderClubName(nxtMatch.red_club)) nxtMatch.red_club = '';
+        }
+      }
+
+      if (!nxtMatch.category && mapping.categoryName) {
+        nxtMatch.category = mapping.categoryName;
+      }
+    });
+
+    normalizedMappings.sort((a, b) => sortByBoutCode(a.sourceBout || '', b.sourceBout || ''));
+    dedupedMatches.sort((a, b) => sortByBoutCode(a.bout, b.bout));
+
+    return {
+      matches: dedupedMatches,
+      mappings: normalizedMappings
+    };
+  };
+
   const handleBulkRingChange = (targetRing: number | 'auto') => {
     setBulkTargetRing(targetRing);
-    if (!previewData || targetRing === 'auto') return;
+    if (!previewData) return;
+
+    if (targetRing === 'auto') {
+      const reconciled = reconcileBracketPreview(previewData, 'auto');
+      setPreviewData({ ...previewData, ...reconciled });
+      return;
+    }
 
     const newMatches = previewData.matches.map(m => ({
       ...m,
       ring: targetRing
     }));
-    setPreviewData({ ...previewData, matches: newMatches });
+    const reconciled = reconcileBracketPreview({ matches: newMatches, mappings: previewData.mappings }, targetRing);
+    setPreviewData({ ...previewData, ...reconciled });
   };
   const [previewData, setPreviewData] = useState<{
     matches: MatchData[];
@@ -417,6 +732,7 @@ export function AIBracketSetup({
     if (!previewData) return;
     setIsProcessing(true);
     setError(null);
+    setStatusMessage(null);
 
     try {
       const rawText = await refineBracketWithGemini({
@@ -425,7 +741,12 @@ export function AIBracketSetup({
       });
 
       const result = cleanAndParseJSON(rawText);
-      setPreviewData(result);
+      const reconciled = reconcileBracketPreview(result);
+      setPreviewData({
+        ...reconciled,
+        fileName: previewData.fileName,
+        fileType: previewData.fileType
+      });
     } catch (err: any) {
       console.error("Refinement Error:", err);
       setError(err.message || "Failed to refine data. Please try again.");
@@ -653,119 +974,7 @@ export function AIBracketSetup({
       });
 
       const result = cleanAndParseJSON(rawText);
-      const normalizedResult = {
-        matches: Array.isArray(result.matches) ? result.matches : [],
-        mappings: Array.isArray(result.mappings) ? result.mappings : []
-      };
-
-      // Capitalize and infer ring from bout number
-      normalizedResult.matches = normalizedResult.matches.map((m: any) => {
-        const bout = (m.bout || '').toString().toUpperCase();
-        const prefix = bout.charAt(0);
-        const boutNum = parseInt(bout.replace(/[^0-9]/g, ''));
-        let inferredRing = bulkTargetRing !== 'auto' ? Number(bulkTargetRing) : m.ring;
-        
-        if (bulkTargetRing === 'auto') {
-          // Numeric range logic (1000s = Ring 1, 2000s = Ring 2, etc.)
-          if (!isNaN(boutNum) && boutNum >= 1000) {
-            const calcRing = Math.floor(boutNum / 1000);
-            if (calcRing <= 12) {
-              inferredRing = calcRing;
-            } else {
-              inferredRing = 1;
-            }
-          } 
-          // Letter prefix logic
-          else if (prefix === 'A') inferredRing = 1;
-          else if (prefix === 'B') inferredRing = 2;
-          else if (prefix === 'C') inferredRing = 3;
-          else if (prefix === 'D') inferredRing = 4;
-          else if (prefix === 'E') inferredRing = 5;
-          else if (prefix === 'F') inferredRing = 6;
-          else if (prefix === 'G') inferredRing = 7;
-          else if (prefix === 'H') inferredRing = 8;
-          else if (prefix === 'I') inferredRing = 9;
-          else if (prefix === 'J') inferredRing = 10;
-          else if (prefix === 'K') inferredRing = 11;
-          else if (prefix === 'L') inferredRing = 12;
-        }
-
-        if (!inferredRing || inferredRing > 12 || inferredRing < 1) {
-          inferredRing = 1;
-        }
-
-        let finalCategory = (m.category || '').toString().toUpperCase();
-        if (isPoomsaeMode && !finalCategory.includes('INDIVIDUAL POOMSAE')) {
-          finalCategory = finalCategory ? `${finalCategory} (INDIVIDUAL POOMSAE)` : 'INDIVIDUAL POOMSAE';
-        }
-
-        const rawBlueName = (m.blue_name || '').toString().toUpperCase();
-        const rawBlueClub = (m.blue_club || '').toString().toUpperCase();
-        const rawRedName = isPoomsaeMode ? '' : (m.red_name || '').toString().toUpperCase();
-        const rawRedClub = isPoomsaeMode ? '' : (m.red_club || '').toString().toUpperCase();
-
-        const blueParsed = extractNameAndClub(rawBlueName, rawBlueClub);
-        const redParsed = extractNameAndClub(rawRedName, rawRedClub);
-
-        return {
-          ...m,
-          ring: Number(inferredRing) || 1,
-          blue_name: blueParsed.cleanName,
-          blue_club: blueParsed.cleanClub,
-          red_name: isPoomsaeMode ? '' : redParsed.cleanName,
-          red_club: isPoomsaeMode ? '' : redParsed.cleanClub,
-          category: finalCategory,
-          bout: bout,
-          privacy_mode: false,
-          is_poomsae_solo: isPoomsaeMode
-        };
-      });
-
-      normalizedResult.mappings = normalizedResult.mappings.map((m: any) => ({
-        ...m,
-        sourceBout: (m.sourceBout || '').toString().toUpperCase(),
-        nextBout: (m.nextBout || '').toString().toUpperCase()
-      }));
-      
-      // Sort mappings by source bout number
-      normalizedResult.mappings.sort((a: any, b: any) => {
-        const parseBout = (bout: string | number) => {
-          let s = bout.toString().replace(/\s+/g, '').toUpperCase();
-          s = s.replace(/^([A-H])O+(\d+)([A-Z]*)$/, '$10$2$3');
-          if (/^[A-Z]/.test(s)) return s;
-          const parsed = parseInt(s.replace(/[^0-9]/g, ''));
-          return isNaN(parsed) ? s : parsed;
-        };
-        const valA = parseBout(a.sourceBout || '');
-        const valB = parseBout(b.sourceBout || '');
-        if (typeof valA === 'number' && typeof valB === 'number') {
-          if (valA !== valB) return valA - valB;
-        } else if (typeof valA === 'string' && typeof valB === 'string') {
-          if (valA !== valB) return valA.localeCompare(valB, undefined, { numeric: true, sensitivity: 'base' });
-        } else if (typeof valA === 'number') return -1;
-        else return 1;
-        return 0;
-      });
-
-      // Sort matches by bout number
-      normalizedResult.matches.sort((a: any, b: any) => {
-        const parseBout = (bout: string | number) => {
-          let s = bout.toString().replace(/\s+/g, '').toUpperCase();
-          s = s.replace(/^([A-H])O+(\d+)([A-Z]*)$/, '$10$2$3');
-          if (/^[A-Z]/.test(s)) return s;
-          const parsed = parseInt(s.replace(/[^0-9]/g, ''));
-          return isNaN(parsed) ? s : parsed;
-        };
-        const valA = parseBout(a.bout || '');
-        const valB = parseBout(b.bout || '');
-        if (typeof valA === 'number' && typeof valB === 'number') {
-          if (valA !== valB) return valA - valB;
-        } else if (typeof valA === 'string' && typeof valB === 'string') {
-          if (valA !== valB) return valA.localeCompare(valB, undefined, { numeric: true, sensitivity: 'base' });
-        } else if (typeof valA === 'number') return -1;
-        else return 1;
-        return 0;
-      });
+      const normalizedResult = reconcileBracketPreview(result);
 
       setPreviewData({
         ...normalizedResult,
@@ -820,81 +1029,93 @@ export function AIBracketSetup({
     if (!previewData || !currentEventId || !currentEvent) return;
 
     setIsProcessing(true);
+    setError(null);
+    setStatusMessage(null);
     try {
-      // Helper to get ring from bout prefix or number
-      const getRingFromBout = (bout: string | number) => {
-        if (bulkTargetRing !== 'auto') return Number(bulkTargetRing);
-        const boutStr = (bout || '').toString();
-        const boutNum = parseInt(boutStr.replace(/[^0-9]/g, ''));
-        if (!isNaN(boutNum) && boutNum >= 1000) {
-          const calcRing = Math.floor(boutNum / 1000);
-          if (calcRing <= 12) return calcRing;
-        }
+      const reconciled = reconcileBracketPreview(previewData);
+      const getRingFromBout = (bout: string | number) => resolveRingFromBout(bout);
 
-        const prefix = boutStr.charAt(0).toUpperCase();
-        if (prefix === 'A') return 1;
-        if (prefix === 'B') return 2;
-        if (prefix === 'C') return 3;
-        if (prefix === 'D') return 4;
-        if (prefix === 'E') return 5;
-        if (prefix === 'F') return 6;
-        if (prefix === 'G') return 7;
-        if (prefix === 'H') return 8;
-        if (prefix === 'I') return 9;
-        if (prefix === 'J') return 10;
-        if (prefix === 'K') return 11;
-        if (prefix === 'L') return 12;
-        return 1;
-      };
-
-      // 0. Pre-process matches to ensure perfect data normalization (Uppercase, EventId, Ring Number, Normalized Bouts)
-      const processedMatches = previewData.matches.map((m: MatchData) => {
+      // 0. Pre-process & deduplicate matches (Uppercase, EventId, Ring Number, Normalized Bouts)
+      const processedMatchesMap = new Map<string, MatchData>();
+      reconciled.matches.forEach((m: MatchData) => {
         const rNum = Number(m.ring || getRingFromBout(m.bout));
-        return {
+        const normalizedBout = normalizeBoutWithRing(m.bout, rNum, m.originalRing);
+        const cleanCat = m.category?.toUpperCase().trim() || '';
+        const dedupKey = `${rNum}_${normalizedBout}`;
+        const candidate: MatchData = {
           ...m,
           ring: rNum,
           eventId: currentEventId,
           blue_name: m.blue_name?.toUpperCase().trim() || '',
-          blue_club: m.blue_club?.toUpperCase().trim() || '',
+          blue_club: isPlaceholderClubName(m.blue_club) ? '' : (m.blue_club?.toUpperCase().trim() || ''),
           red_name: m.red_name?.toUpperCase().trim() || '',
-          red_club: m.red_club?.toUpperCase().trim() || '',
-          category: m.category?.toUpperCase().trim() || '',
-          bout: normalizeBoutWithRing(m.bout, rNum, m.originalRing),
+          red_club: isPlaceholderClubName(m.red_club) ? '' : (m.red_club?.toUpperCase().trim() || ''),
+          category: cleanCat,
+          bout: normalizedBout,
           privacy_mode: m.privacy_mode || false
         };
+        if (!processedMatchesMap.has(dedupKey)) {
+          processedMatchesMap.set(dedupKey, candidate);
+        }
+      });
+      const processedMatches = Array.from(processedMatchesMap.values());
+
+      // Build normalized mappings anchored to the resolved ring so numeric & alphanumeric bouts align
+      const normalizedAppliedMappings: BoutMapping[] = reconciled.mappings.map((m, idx) => {
+        const matchingSource = processedMatches.find((match: MatchData) => isBoutMatch(match.bout, m.sourceBout));
+        const matchingNext = processedMatches.find((match: MatchData) => isBoutMatch(match.bout, m.nextBout));
+        const matchingMatch = matchingNext || matchingSource;
+        const ringNum = matchingMatch
+          ? Number(matchingMatch.ring)
+          : (bulkTargetRing !== 'auto' ? Number(bulkTargetRing) : getRingFromBout(m.sourceBout || ''));
+        const normSource = normalizeBoutWithRing(m.sourceBout || '', ringNum, matchingSource?.originalRing);
+        const normNext = normalizeBoutWithRing(m.nextBout || '', matchingNext?.ring || ringNum, matchingNext?.originalRing);
+        const resolvedCategory = (m.categoryName || matchingMatch?.category || "AUTO-EXTRACTED FROM FILE").toUpperCase().trim();
+        const slotVal: 'Chung' | 'Hong' = (m.slot || '').toLowerCase().includes('red') || (m.slot || '').toLowerCase().includes('hong') ? 'Hong' : 'Chung';
+
+        return {
+          id: `local_${Date.now()}_${idx}`,
+          ...m,
+          ring: ringNum,
+          sourceBout: normSource,
+          nextBout: normNext,
+          slot: slotVal,
+          eventId: currentEventId,
+          eventName: currentEvent.name,
+          categoryName: resolvedCategory
+        } as BoutMapping;
       });
 
       // Align placeholder names in processedMatches with the advancement mappings
-      previewData.mappings.forEach((m) => {
-        const targetBout = normalizeBoutNumber(m.nextBout || '');
-        const sourceBout = normalizeBoutNumber(m.sourceBout || '');
+      normalizedAppliedMappings.forEach((m) => {
+        const targetBout = m.nextBout;
+        const sourceBout = m.sourceBout;
+        const ringNum = (m as any).ring || getRingFromBout(sourceBout);
         const slot = (m.slot || '').toLowerCase().trim();
         
-        // Find the next bout match in processedMatches
         const matchToUpdate = processedMatches.find((match: MatchData) => 
+          match.ring === ringNum && isBoutMatch(match.bout, targetBout)
+        ) || processedMatches.find((match: MatchData) => 
           isBoutMatch(match.bout, targetBout)
         );
         
         if (matchToUpdate) {
-          const placeholderStr = `WINNER OF ${sourceBout}`;
+          const placeholderStr = `WINNER OF ${formatBoutNumber(matchToUpdate.ring || ringNum, sourceBout, boutNumberingMode)}`;
           if (slot.includes('blue') || slot.includes('chung')) {
-            // Check if current name is empty or currently looks like a placeholder
-            const currName = (matchToUpdate.blue_name || '').toUpperCase().trim();
-            if (!currName || currName === 'WINNER' || currName.includes('WINNER OF') || currName.includes('WINNER') || currName.match(/^[A-L]?\d+$/)) {
+            if (isPlaceholderPlayer(matchToUpdate.blue_name)) {
               matchToUpdate.blue_name = placeholderStr;
-              matchToUpdate.blue_club = '';
+              if (isPlaceholderClubName(matchToUpdate.blue_club)) matchToUpdate.blue_club = '';
             }
           } else if (slot.includes('red') || slot.includes('hong')) {
-            const currName = (matchToUpdate.red_name || '').toUpperCase().trim();
-            if (!currName || currName === 'WINNER' || currName.includes('WINNER OF') || currName.includes('WINNER') || currName.match(/^[A-L]?\d+$/)) {
+            if (isPlaceholderPlayer(matchToUpdate.red_name)) {
               matchToUpdate.red_name = placeholderStr;
-              matchToUpdate.red_club = '';
+              if (isPlaceholderClubName(matchToUpdate.red_club)) matchToUpdate.red_club = '';
             }
           }
         }
       });
 
-      // Save local backup mapping per ring (Moved higher so it won't be blocked by Firestore network errors)
+      // Save local backup mapping per ring
       const mappingsByRing: Record<string, BoutMapping[]> = {};
       const matchesByRing: Record<string, MatchData[]> = {};
 
@@ -905,44 +1126,12 @@ export function AIBracketSetup({
         matchesByRing[sRing].push(m);
       });
 
-      previewData.mappings.forEach(m => {
-        const sourceStr = (m.sourceBout || '').toString();
-        
-        const matchingMatch = processedMatches.find((match: MatchData) => 
-          isBoutMatch(match.bout, m.sourceBout) || isBoutMatch(match.bout, m.nextBout)
-        );
-        const ringNum = matchingMatch 
-          ? matchingMatch.ring 
-          : (bulkTargetRing !== 'auto' ? Number(bulkTargetRing) : getRingFromBout(sourceStr));
+      normalizedAppliedMappings.forEach(m => {
+        const ringNum = (m as any).ring || (bulkTargetRing !== 'auto' ? Number(bulkTargetRing) : getRingFromBout(m.sourceBout));
         const sRing = ringNum.toString();
-        
         if (!mappingsByRing[sRing]) mappingsByRing[sRing] = [];
-        const resolvedCategory = (m.categoryName || (matchingMatch ? matchingMatch.category : "Auto-Extracted from File")).toUpperCase().trim();
-        
-        mappingsByRing[sRing].push({
-           ...m,
-           sourceBout: normalizeBoutNumber(m.sourceBout || ''),
-           nextBout: normalizeBoutNumber(m.nextBout || ''),
-           eventId: currentEventId,
-           eventName: currentEvent.name,
-           categoryName: resolvedCategory
-        });
+        mappingsByRing[sRing].push(m);
       });
-
-      // If bulkTargetRing is specified, ensure all extracted mappings are also recorded for that ring
-      if (bulkTargetRing !== 'auto') {
-        const sRing = bulkTargetRing.toString();
-        if (!mappingsByRing[sRing] || mappingsByRing[sRing].length === 0) {
-          mappingsByRing[sRing] = previewData.mappings.map(m => ({
-            ...m,
-            sourceBout: normalizeBoutNumber(m.sourceBout || ''),
-            nextBout: normalizeBoutNumber(m.nextBout || ''),
-            eventId: currentEventId,
-            eventName: currentEvent.name,
-            categoryName: (m.categoryName || "Auto-Extracted from File").toUpperCase().trim()
-          }));
-        }
-      }
 
       const allRings = new Set([...Object.keys(mappingsByRing), ...Object.keys(matchesByRing)]);
       
@@ -950,11 +1139,11 @@ export function AIBracketSetup({
         const next: Record<string, any> = { ...(prev || {}) };
 
         allRings.forEach(sRing => {
-           const key = `${currentEventId}_${sRing}`;
-           next[key] = {
-             mappings: mappingsByRing[sRing] || [],
-             matches: matchesByRing[sRing] || []
-           };
+          const key = `${currentEventId}_${sRing}`;
+          next[key] = {
+            mappings: mappingsByRing[sRing] || [],
+            matches: matchesByRing[sRing] || []
+          };
         });
 
         try {
@@ -983,23 +1172,34 @@ export function AIBracketSetup({
         await Promise.all(backupPromises);
       }
 
-      // 1. Save Mappings to Firestore (event_logic) with uppercase category matching
-      const mappingPromises = previewData.mappings.map(m => {
-        const matchingMatch = processedMatches.find((match: MatchData) => 
-          isBoutMatch(match.bout, m.sourceBout) || isBoutMatch(match.bout, m.nextBout)
-        );
-        const ringNum = matchingMatch ? matchingMatch.ring : getRingFromBout(m.sourceBout || '');
-        const resolvedCategory = (m.categoryName || (matchingMatch ? matchingMatch.category : "Auto-Extracted from File")).toUpperCase().trim();
+      // 1. Clean up colliding stale event_logic docs for this event & save deduplicated mappings to Firestore
+      if (!isFirestoreQuotaExceeded && normalizedAppliedMappings.length > 0) {
+        try {
+          const existingSnap = await getDocs(query(collection(db, 'event_logic'), where('eventId', '==', currentEventId)));
+          const deletePromises: Promise<void>[] = [];
+          existingSnap.docs.forEach(docSnap => {
+            const ex = docSnap.data() as any;
+            const collides = normalizedAppliedMappings.some(nm =>
+              (isBoutMatch(ex.nextBout, nm.nextBout) && ex.slot === nm.slot) ||
+              (isBoutMatch(ex.sourceBout, nm.sourceBout) && isBoutMatch(ex.nextBout, nm.nextBout))
+            );
+            if (collides) {
+              deletePromises.push(deleteDoc(doc(db, 'event_logic', docSnap.id)));
+            }
+          });
+          if (deletePromises.length > 0) {
+            await Promise.all(deletePromises).catch(err => console.error("Error cleaning stale mappings:", err));
+          }
+        } catch (cleanupErr) {
+          console.error("Error querying stale event_logic docs:", cleanupErr);
+        }
+      }
 
+      const mappingPromises = normalizedAppliedMappings.map(m => {
         if (isFirestoreQuotaExceeded) return Promise.resolve();
+        const { id: _localId, ...payload } = m as any;
         return addDoc(collection(db, 'event_logic'), {
-          ...m,
-          ring: ringNum,
-          sourceBout: normalizeBoutNumber(m.sourceBout || ''),
-          nextBout: normalizeBoutNumber(m.nextBout || ''),
-          eventId: currentEventId,
-          eventName: currentEvent.name,
-          categoryName: resolvedCategory,
+          ...payload,
           createdAt: serverTimestamp()
         }).catch((err) => console.error("Error saving mapping document:", err));
       });
@@ -1008,7 +1208,7 @@ export function AIBracketSetup({
       if (!isFirestoreQuotaExceeded) {
         await setDoc(doc(db, 'tournaments', currentEventId, 'bracket', 'data'), {
           matches: processedMatches,
-          mappings: previewData.mappings,
+          mappings: normalizedAppliedMappings,
           updatedAt: serverTimestamp()
         }).catch(err => console.error("Error saving tournaments bracket data:", err));
       }
@@ -1023,30 +1223,22 @@ export function AIBracketSetup({
         }
       });
 
-      // Check mappings for higher bout numbers too
-      previewData.mappings.forEach(m => {
-        const sourceStr = (m.sourceBout || '').toString();
-        const nextStr = (m.nextBout || '').toString();
-        const sourceNum = parseInt(sourceStr.replace(/[^0-9]/g, '') || '0');
-        const nextNum = parseInt(nextStr.replace(/[^0-9]/g, '') || '0');
-        
-        const matchingSource = processedMatches.find((match: MatchData) => isBoutMatch(match.bout, m.sourceBout));
-        const matchingNext = processedMatches.find((match: MatchData) => isBoutMatch(match.bout, m.nextBout));
-        
-        const sRing = matchingSource ? matchingSource.ring : getRingFromBout(sourceStr);
-        const nRing = matchingNext ? matchingNext.ring : getRingFromBout(nextStr);
-
-        if (sourceNum > (ringTotals.get(sRing) || 0)) ringTotals.set(sRing, sourceNum);
-        if (nextNum > (ringTotals.get(nRing) || 0)) ringTotals.set(nRing, nextNum);
+      normalizedAppliedMappings.forEach(m => {
+        const sourceNum = parseInt((m.sourceBout || '').toString().replace(/[^0-9]/g, '') || '0');
+        const nextNum = parseInt((m.nextBout || '').toString().replace(/[^0-9]/g, '') || '0');
+        const rNum = (m as any).ring || getRingFromBout(m.sourceBout || '');
+        if (sourceNum > (ringTotals.get(rNum) || 0)) ringTotals.set(rNum, sourceNum);
+        if (nextNum > (ringTotals.get(rNum) || 0)) ringTotals.set(rNum, nextNum);
       });
 
-      // 2. Update Rings: Load first 3 matches directly to active rings slots (currentBout, onDeck, inTheHole) 
-      const assignedMatchIds = new Set<string>();
+      // 2. Update Rings: Load first matches directly to active rings slots (onDeck, inTheHole)
+      const assignedMatchKeys = new Set<string>();
+      const makeMatchKey = (ringNum: number, boutVal: string | number) =>
+        `${ringNum}_${normalizeBoutWithRing(boutVal, ringNum)}`;
 
       const updatedRings = rings.map(r => {
         const ringMatches = processedMatches.filter(m => m.ring === r.ringNumber);
         
-        let ringChanged = false;
         let currentBout = r.currentBout;
         let onDeck = r.onDeck;
         let inTheHole = r.inTheHole;
@@ -1060,60 +1252,48 @@ export function AIBracketSetup({
 
         let availableMatchIndex = 0;
 
-        // Load or update currentBout: We keep the current active bout as null (idle) initially if empty, so the 1st bout goes to the upcoming (onDeck) slot instead.
         if (isCurrentBoutEmpty) {
           currentBout = null;
-          ringChanged = true;
         } else {
           const match = ringMatches.find(m => isBoutMatch(m.bout, currentBout!.bout));
           if (match) {
             currentBout = { ...currentBout, ...match };
-            assignedMatchIds.add(match.bout.toString());
-            ringChanged = true;
+            assignedMatchKeys.add(makeMatchKey(r.ringNumber, match.bout));
           }
         }
 
-        // Load or update onDeck
         if (isOnDeckEmpty) {
           if (availableMatchIndex < ringMatches.length) {
             onDeck = ringMatches[availableMatchIndex];
-            assignedMatchIds.add(onDeck.bout.toString());
+            assignedMatchKeys.add(makeMatchKey(r.ringNumber, onDeck.bout));
             availableMatchIndex++;
-            ringChanged = true;
           } else {
             onDeck = null;
-            ringChanged = true;
           }
         } else {
           const match = ringMatches.find(m => isBoutMatch(m.bout, onDeck!.bout));
           if (match) {
             onDeck = { ...onDeck, ...match };
-            assignedMatchIds.add(match.bout.toString());
-            ringChanged = true;
+            assignedMatchKeys.add(makeMatchKey(r.ringNumber, match.bout));
           }
         }
 
-        // Load or update inTheHole
         if (isInTheHoleEmpty) {
           if (availableMatchIndex < ringMatches.length) {
             inTheHole = ringMatches[availableMatchIndex];
-            assignedMatchIds.add(inTheHole.bout.toString());
+            assignedMatchKeys.add(makeMatchKey(r.ringNumber, inTheHole.bout));
             availableMatchIndex++;
-            ringChanged = true;
           } else {
             inTheHole = null;
-            ringChanged = true;
           }
         } else {
           const match = ringMatches.find(m => isBoutMatch(m.bout, inTheHole!.bout));
           if (match) {
             inTheHole = { ...inTheHole, ...match };
-            assignedMatchIds.add(match.bout.toString());
-            ringChanged = true;
+            assignedMatchKeys.add(makeMatchKey(r.ringNumber, match.bout));
           }
         }
 
-        // Keep nextBoutNumber pointed correctly
         let nextBoutNo = r.nextBoutNumber || 1;
         if (currentBout) {
           nextBoutNo = getBoutNumber(currentBout.bout) + 1;
@@ -1135,9 +1315,11 @@ export function AIBracketSetup({
       localStorage.setItem('tkd_rings', JSON.stringify(updatedRings));
       setRings(updatedRings);
       
-      // 3. Update Bout Queue (add only unassigned standby matches to the standby queue to prevent active court duplication)
+      // 3. Update Bout Queue (add only unassigned standby matches and deduplicate against existing queue)
       setBoutQueue(prev => {
-        const unassignedMatches = processedMatches.filter(m => !assignedMatchIds.has(m.bout.toString()));
+        const unassignedMatches = processedMatches.filter(
+          m => !assignedMatchKeys.has(makeMatchKey(m.ring, m.bout))
+        );
 
         const newBouts = unassignedMatches.map(m => ({
           id: Math.random().toString(36).substr(2, 9),
@@ -1154,7 +1336,6 @@ export function AIBracketSetup({
           );
           
           if (existingIndex !== -1) {
-            // Overwrite details of the existing placeholder match while keeping its unique ID and base properties
             const existingBout = updatedQueue[existingIndex];
             updatedQueue[existingIndex] = {
               ...existingBout,
@@ -1179,25 +1360,15 @@ export function AIBracketSetup({
 
       if (setMappings) {
         setMappings(prev => {
-          const newMappings = previewData.mappings.map((m, idx) => {
-            const matchingMatch = processedMatches.find((match: MatchData) => 
-              isBoutMatch(match.bout, m.sourceBout) || isBoutMatch(match.bout, m.nextBout)
+          const filtered = prev.filter(pm => {
+            if (pm.eventId !== currentEventId) return true;
+            const collides = normalizedAppliedMappings.some(nm =>
+              (isBoutMatch(pm.nextBout, nm.nextBout) && pm.slot === nm.slot) ||
+              (isBoutMatch(pm.sourceBout, nm.sourceBout) && isBoutMatch(pm.nextBout, nm.nextBout))
             );
-            const ringNum = matchingMatch ? matchingMatch.ring : getRingFromBout(m.sourceBout || '');
-            const resolvedCategory = (m.categoryName || (matchingMatch ? matchingMatch.category : "Auto-Extracted from File")).toUpperCase().trim();
-            return {
-              id: `local_${Date.now()}_${idx}`,
-              ...m,
-              ring: ringNum,
-              sourceBout: normalizeBoutNumber(m.sourceBout || ''),
-              nextBout: normalizeBoutNumber(m.nextBout || ''),
-              slot: m.slot || 'Chung',
-              eventId: currentEventId,
-              eventName: currentEvent.name,
-              categoryName: resolvedCategory
-            } as BoutMapping;
+            return !collides;
           });
-          return [...prev.filter(pm => pm.eventId !== currentEventId), ...newMappings];
+          return [...filtered, ...normalizedAppliedMappings];
         });
       }
 
@@ -1209,7 +1380,11 @@ export function AIBracketSetup({
         onSelectRing(assignedRingNumber);
       }
 
-      alert(`Bracket mappings and ${previewData.matches.length} matches successfully applied to Ring ${assignedRingNumber}!\n\nCheck the Active Advancement Logic panel and the Ring ${assignedRingNumber} Match Queue.`);
+      setTimeout(() => {
+        window.dispatchEvent(new CustomEvent('tkd_force_propagate_winners'));
+      }, 150);
+
+      setStatusMessage(`Applied ${processedMatches.length} matches and ${normalizedAppliedMappings.length} advancement mappings to Ring ${assignedRingNumber}.`);
       if (onSuccess) onSuccess();
       setPreviewData(null);
       setFile(null);
@@ -1234,13 +1409,15 @@ export function AIBracketSetup({
     }
 
     setIsSyncing(true);
+    setError(null);
+    setStatusMessage(null);
     try {
       let successCount = 0;
       for (const match of previewData.matches) {
         const success = await syncToGoogleSheets(sheetUrl, match, currentEvent.name);
         if (success) successCount++;
       }
-      alert(`Successfully synced ${successCount} matches to Google Sheets!`);
+      setStatusMessage(`Synced ${successCount} matches to Google Sheets.`);
     } catch (err) {
       console.error("Sync Error:", err);
       setError("Failed to sync matches to Google Sheets.");
@@ -1415,6 +1592,22 @@ export function AIBracketSetup({
                 </div>
               )}
             </div>
+
+            {statusMessage && (
+              <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-2xl flex items-center justify-between gap-3 text-emerald-700 text-sm font-bold">
+                <div className="flex items-center gap-3">
+                  <CheckCircle2 size={20} className="shrink-0" />
+                  <span>{statusMessage}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setStatusMessage(null)}
+                  className="text-emerald-500 hover:text-emerald-700"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            )}
 
             {error && (
               <div className="p-4 bg-red-50 border border-red-100 rounded-2xl flex flex-wrap items-center justify-between gap-3 text-red-600 text-sm font-bold">
