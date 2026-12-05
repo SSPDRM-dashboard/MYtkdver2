@@ -10734,67 +10734,232 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
                       <span>Stop Timer</span>
                     </button>
                   </div>
-                  {/* Voice Command Buttons (Below Start Timer & Stop Timer) */}
-                  <div className="grid grid-cols-2 gap-2.5 sm:gap-4">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        speakTaekwondoCommand('joombi_shijak', setActiveVoicePhase, () => {
-                          if (!isRingTimerRunningRef.current) {
-                            onStartTimerRef.current?.();
-                          }
-                        })
-                      }
-                      className={cn(
-                        "min-h-[42px] sm:min-h-[46px] py-2 px-3 rounded-xl font-black text-xs sm:text-sm uppercase tracking-wider transition-all flex items-center justify-center gap-2 border-2 shadow-sm cursor-pointer active:scale-95",
-                        activeVoicePhase === 'joombi' || activeVoicePhase === 'shijak'
-                          ? "bg-blue-600 text-white border-blue-600 shadow-blue-200"
-                          : "bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-600 hover:text-white hover:border-blue-600"
-                      )}
-                      title="Play Joombi ... Shijak! and start the match timer"
-                    >
-                      <Volume2
-                        size={15}
-                        className={activeVoicePhase === 'joombi' || activeVoicePhase === 'shijak' ? 'animate-pulse' : ''}
-                      />
-                      <span>
-                        {activeVoicePhase === 'joombi'
-                          ? 'Joombi...'
-                          : activeVoicePhase === 'shijak'
-                            ? 'Shijak!'
-                            : 'Joombi - Shijak'}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        speakTaekwondoCommand('barro_shore', setActiveVoicePhase, () => {
-                          if (isRingTimerRunningRef.current) {
-                            onStopTimerRef.current?.();
-                          }
-                        })
-                      }
-                      className={cn(
-                        "min-h-[42px] sm:min-h-[46px] py-2 px-3 rounded-xl font-black text-xs sm:text-sm uppercase tracking-wider transition-all flex items-center justify-center gap-2 border-2 shadow-sm cursor-pointer active:scale-95",
-                        activeVoicePhase === 'barro' || activeVoicePhase === 'shore'
-                          ? "bg-amber-600 text-white border-amber-600 shadow-amber-200"
-                          : "bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-600 hover:text-white hover:border-amber-600"
-                      )}
-                      title="Play Barro ... Shore! and stop the match timer"
-                    >
-                      <Volume2
-                        size={15}
-                        className={activeVoicePhase === 'barro' || activeVoicePhase === 'shore' ? 'animate-pulse' : ''}
-                      />
-                      <span>
-                        {activeVoicePhase === 'barro'
-                          ? 'Barro...'
-                          : activeVoicePhase === 'shore'
-                            ? 'Shore!'
-                            : 'Barro - Shore'}
-                      </span>
-                    </button>
-                  </div>
+                  {/* WT Poomsae Voice Command Buttons (Below Start Timer & Stop Timer) */}
+                  {(() => {
+                    const isSelValid =
+                      !poomsaeSelection?.boutKey ||
+                      poomsaeSelection.boutKey === 'idle' ||
+                      poomsaeSelection.boutKey === currentBoutKeyForTimer;
+                    const targetMatchesForVoice =
+                      !poomsaeScoringTarget?.boutKey ||
+                      poomsaeScoringTarget.boutKey === 'idle' ||
+                      poomsaeScoringTarget.boutKey === currentBoutKeyForTimer;
+                    const activePoomsaeNum: 1 | 2 =
+                      (targetMatchesForVoice ? poomsaeScoringTarget?.activePoomsae : undefined) || 1;
+                    const selectedPoomsaeName = isSelValid
+                      ? activePoomsaeNum === 2
+                        ? (poomsaeSelection?.poomsae2 || poomsaeSelection?.poomsae1 || '')
+                        : (poomsaeSelection?.poomsae1 || poomsaeSelection?.poomsae2 || '')
+                      : '';
+                    const shortPoomsaeLabel = selectedPoomsaeName.replace(/\s*\(\d+\)\s*$/, '').trim();
+
+                    const isChooljeonActive = activeVoicePhase === 'chooljeon';
+                    const isCharyeotActive =
+                      activeVoicePhase === 'charyeot' || activeVoicePhase === 'kyeongrye';
+                    const isJoombiBtnActive =
+                      activeVoicePhase === 'poomsae' || activeVoicePhase === 'joombi';
+                    const isShijakBtnActive = activeVoicePhase === 'shijak';
+                    const isBarroBtnActive =
+                      activeVoicePhase === 'barro' || activeVoicePhase === 'shore';
+                    const isPyochulActive = activeVoicePhase === 'pyochul';
+                    const isChungSeungActive = activeVoicePhase === 'chung_seung';
+                    const isHongSeungActive = activeVoicePhase === 'hong_seung';
+                    const isTaejangActive = activeVoicePhase === 'taejang';
+
+                    return (
+                      <div className="pt-1 space-y-1.5">
+                        <div className="text-[9px] font-black text-slate-400 uppercase tracking-widest px-0.5">
+                          WT Poomsae Voice Commands
+                        </div>
+                        <div className="grid grid-cols-3 gap-1.5 sm:gap-2">
+                          {/* 1. Chool-jeon */}
+                          <button
+                            type="button"
+                            onClick={() => speakTaekwondoCommand('chooljeon', setActiveVoicePhase)}
+                            className={cn(
+                              "min-h-[38px] sm:min-h-[42px] py-1.5 px-2 rounded-xl font-black text-[10px] sm:text-xs uppercase tracking-wide transition-all flex items-center justify-center gap-1 border-2 shadow-sm cursor-pointer active:scale-95",
+                              isChooljeonActive
+                                ? "bg-slate-800 text-white border-slate-800"
+                                : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-800 hover:text-white hover:border-slate-800"
+                            )}
+                            title="Play Chool-jeon (Enter the mat)"
+                          >
+                            <Volume2 size={13} className={isChooljeonActive ? 'animate-pulse shrink-0' : 'shrink-0'} />
+                            <span className="truncate">{isChooljeonActive ? 'Chool-jeon!' : '1. Chool-jeon'}</span>
+                          </button>
+
+                          {/* 2. Charyeot - Kyeongrye */}
+                          <button
+                            type="button"
+                            onClick={() => speakTaekwondoCommand('charyeot_kyeongrye', setActiveVoicePhase)}
+                            className={cn(
+                              "min-h-[38px] sm:min-h-[42px] py-1.5 px-2 rounded-xl font-black text-[10px] sm:text-xs uppercase tracking-wide transition-all flex items-center justify-center gap-1 border-2 shadow-sm cursor-pointer active:scale-95",
+                              isCharyeotActive
+                                ? "bg-indigo-600 text-white border-indigo-600"
+                                : "bg-indigo-50 text-indigo-700 border-indigo-200 hover:bg-indigo-600 hover:text-white hover:border-indigo-600"
+                            )}
+                            title="Play Charyeot → 0.7s → Kyeong-rye (Attention & Bow)"
+                          >
+                            <Volume2 size={13} className={isCharyeotActive ? 'animate-pulse shrink-0' : 'shrink-0'} />
+                            <span className="truncate">
+                              {activeVoicePhase === 'charyeot'
+                                ? 'Charyeot...'
+                                : activeVoicePhase === 'kyeongrye'
+                                  ? 'Kyeongrye!'
+                                  : '2. Charyeot'}
+                            </span>
+                          </button>
+
+                          {/* 3. Poomsae - Joombi */}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              speakTaekwondoCommand(
+                                'poomsae_joombi',
+                                setActiveVoicePhase,
+                                undefined,
+                                { poomsaeName: selectedPoomsaeName }
+                              )
+                            }
+                            className={cn(
+                              "min-h-[38px] sm:min-h-[42px] py-1.5 px-2 rounded-xl font-black text-[10px] sm:text-xs uppercase tracking-wide transition-all flex items-center justify-center gap-1 border-2 shadow-sm cursor-pointer active:scale-95",
+                              isJoombiBtnActive
+                                ? "bg-blue-600 text-white border-blue-600"
+                                : "bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-600 hover:text-white hover:border-blue-600"
+                            )}
+                            title={
+                              shortPoomsaeLabel
+                                ? `Read ${shortPoomsaeLabel} → 0.7s → Joombi`
+                                : 'Read Selected Poomsae → 0.7s → Joombi'
+                            }
+                          >
+                            <Volume2 size={13} className={isJoombiBtnActive ? 'animate-pulse shrink-0' : 'shrink-0'} />
+                            <span className="truncate">
+                              {activeVoicePhase === 'poomsae'
+                                ? (shortPoomsaeLabel || 'Poomsae...')
+                                : activeVoicePhase === 'joombi'
+                                  ? 'Joombi!'
+                                  : '3. Poomsae-Joombi'}
+                            </span>
+                          </button>
+
+                          {/* 4. Shijak (Starts Timer) */}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              speakTaekwondoCommand('shijak', setActiveVoicePhase, () => {
+                                if (!isRingTimerRunningRef.current) {
+                                  onStartTimerRef.current?.();
+                                }
+                              })
+                            }
+                            className={cn(
+                              "min-h-[38px] sm:min-h-[42px] py-1.5 px-2 rounded-xl font-black text-[10px] sm:text-xs uppercase tracking-wide transition-all flex items-center justify-center gap-1 border-2 shadow-sm cursor-pointer active:scale-95",
+                              isShijakBtnActive
+                                ? "bg-emerald-600 text-white border-emerald-600"
+                                : "bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-600 hover:text-white hover:border-emerald-600"
+                            )}
+                            title="Play Shijak! and start the match timer"
+                          >
+                            <Volume2 size={13} className={isShijakBtnActive ? 'animate-pulse shrink-0' : 'shrink-0'} />
+                            <span className="truncate">{isShijakBtnActive ? 'Shijak!' : '4. Shijak'}</span>
+                          </button>
+
+                          {/* 5. Barro - Shore (Stops Timer) */}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              speakTaekwondoCommand('barro_shore', setActiveVoicePhase, () => {
+                                if (isRingTimerRunningRef.current) {
+                                  onStopTimerRef.current?.();
+                                }
+                              })
+                            }
+                            className={cn(
+                              "min-h-[38px] sm:min-h-[42px] py-1.5 px-2 rounded-xl font-black text-[10px] sm:text-xs uppercase tracking-wide transition-all flex items-center justify-center gap-1 border-2 shadow-sm cursor-pointer active:scale-95",
+                              isBarroBtnActive
+                                ? "bg-amber-600 text-white border-amber-600"
+                                : "bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-600 hover:text-white hover:border-amber-600"
+                            )}
+                            title="Play Barro → 0.6s → Shore! and stop the match timer"
+                          >
+                            <Volume2 size={13} className={isBarroBtnActive ? 'animate-pulse shrink-0' : 'shrink-0'} />
+                            <span className="truncate">
+                              {activeVoicePhase === 'barro'
+                                ? 'Barro...'
+                                : activeVoicePhase === 'shore'
+                                  ? 'Shore!'
+                                  : '5. Barro-Shore'}
+                            </span>
+                          </button>
+
+                          {/* 6. Pyo-chul (Display Scores) */}
+                          <button
+                            type="button"
+                            onClick={() => speakTaekwondoCommand('pyochul', setActiveVoicePhase)}
+                            className={cn(
+                              "min-h-[38px] sm:min-h-[42px] py-1.5 px-2 rounded-xl font-black text-[10px] sm:text-xs uppercase tracking-wide transition-all flex items-center justify-center gap-1 border-2 shadow-sm cursor-pointer active:scale-95",
+                              isPyochulActive
+                                ? "bg-purple-600 text-white border-purple-600"
+                                : "bg-purple-50 text-purple-700 border-purple-200 hover:bg-purple-600 hover:text-white hover:border-purple-600"
+                            )}
+                            title="Play Pyo-chul (Display scores)"
+                          >
+                            <Volume2 size={13} className={isPyochulActive ? 'animate-pulse shrink-0' : 'shrink-0'} />
+                            <span className="truncate">{isPyochulActive ? 'Pyo-chul!' : '6. Pyo-chul'}</span>
+                          </button>
+
+                          {/* 7. Chung Seung (Blue Wins) */}
+                          <button
+                            type="button"
+                            onClick={() => speakTaekwondoCommand('chung_seung', setActiveVoicePhase)}
+                            className={cn(
+                              "min-h-[38px] sm:min-h-[42px] py-1.5 px-2 rounded-xl font-black text-[10px] sm:text-xs uppercase tracking-wide transition-all flex items-center justify-center gap-1 border-2 shadow-sm cursor-pointer active:scale-95",
+                              isChungSeungActive
+                                ? "bg-[#0077c8] text-white border-[#0077c8]"
+                                : "bg-sky-50 text-[#0077c8] border-sky-200 hover:bg-[#0077c8] hover:text-white hover:border-[#0077c8]"
+                            )}
+                            title="Play Chung Seung! (Blue Wins)"
+                          >
+                            <Volume2 size={13} className={isChungSeungActive ? 'animate-pulse shrink-0' : 'shrink-0'} />
+                            <span className="truncate">{isChungSeungActive ? 'Chung Seung!' : 'Chung Seung'}</span>
+                          </button>
+
+                          {/* 8. Hong Seung (Red Wins) */}
+                          <button
+                            type="button"
+                            onClick={() => speakTaekwondoCommand('hong_seung', setActiveVoicePhase)}
+                            className={cn(
+                              "min-h-[38px] sm:min-h-[42px] py-1.5 px-2 rounded-xl font-black text-[10px] sm:text-xs uppercase tracking-wide transition-all flex items-center justify-center gap-1 border-2 shadow-sm cursor-pointer active:scale-95",
+                              isHongSeungActive
+                                ? "bg-[#d91e2a] text-white border-[#d91e2a]"
+                                : "bg-rose-50 text-[#d91e2a] border-rose-200 hover:bg-[#d91e2a] hover:text-white hover:border-[#d91e2a]"
+                            )}
+                            title="Play Hong Seung! (Red Wins)"
+                          >
+                            <Volume2 size={13} className={isHongSeungActive ? 'animate-pulse shrink-0' : 'shrink-0'} />
+                            <span className="truncate">{isHongSeungActive ? 'Hong Seung!' : 'Hong Seung'}</span>
+                          </button>
+
+                          {/* 9. Tae-jang (Exit Mat) */}
+                          <button
+                            type="button"
+                            onClick={() => speakTaekwondoCommand('taejang', setActiveVoicePhase)}
+                            className={cn(
+                              "min-h-[38px] sm:min-h-[42px] py-1.5 px-2 rounded-xl font-black text-[10px] sm:text-xs uppercase tracking-wide transition-all flex items-center justify-center gap-1 border-2 shadow-sm cursor-pointer active:scale-95",
+                              isTaejangActive
+                                ? "bg-slate-700 text-white border-slate-700"
+                                : "bg-slate-100 text-slate-700 border-slate-300 hover:bg-slate-700 hover:text-white hover:border-slate-700"
+                            )}
+                            title="Play Tae-jang (Exit the mat)"
+                          >
+                            <Volume2 size={13} className={isTaejangActive ? 'animate-pulse shrink-0' : 'shrink-0'} />
+                            <span className="truncate">{isTaejangActive ? 'Tae-jang!' : 'Tae-jang'}</span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
               )}
 
