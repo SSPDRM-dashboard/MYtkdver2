@@ -1,0 +1,16 @@
+{
+  "functions": {
+    "api/waychamp.ts": {
+      "includeFiles": "firebase-applet-config.json"
+    }
+  },
+  "rewrites": [
+    { "source": "/api/waychamp", "destination": "/api/waychamp?__path=/api/waychamp" },
+    { "source": "/api/waychamp/(.*)", "destination": "/api/waychamp?__path=/api/waychamp/$1" },
+    { "source": "/events-listener", "destination": "/api/waychamp?__path=/events-listener" },
+    { "source": "/events-listener/(.*)", "destination": "/api/waychamp?__path=/events-listener/$1" },
+    { "source": "/ring/:mat/events-listener", "destination": "/api/waychamp?__path=/ring/:mat/events-listener" },
+    { "source": "/ring/:mat/events-listener/(.*)", "destination": "/api/waychamp?__path=/ring/:mat/events-listener/$1" },
+    { "source": "/(.*)", "destination": "/index.html" }
+  ]
+}

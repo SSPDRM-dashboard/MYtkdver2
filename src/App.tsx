@@ -55,7 +55,7 @@ import { QRCodeSVG } from 'qrcode.react';
 import { MatchData, RingStatus, EventData, BoutMapping, MatchHistoryItem, AdminBoutOverride, RingWinnerBroadcast, RingTimerState, RingPoomsaeSelection, PoomsaeJudgeScore, RingPoomsaeScoringTarget, PoomsaeSideScoreSummary, PoomsaeJudgeBreakdownItem, PoomsaeJudgePresence } from './types';
 import { PoomsaeScreenView } from './components/PoomsaeScreenView';
 import { JudgeScoringView } from './components/JudgeScoringView';
-import { WaychampSettings } from './components/WaychampSettings';
+import { WaychampSettings, WaychampStatusResponse, WaychampPendingResult } from './components/WaychampSettings';
 import { buildPoomsaeJudgeScoreDocId, calculatePoomsaePanelScore, clampAccuracy, clampPresentation, formatPoomsaeScore, round2 } from './lib/poomsaeScoring';
 import { speakTaekwondoCommand, stopTaekwondoVoice, TaekwondoVoicePhase } from './lib/taekwondoVoice';
 import { TASheet } from './components/TASheet';
@@ -1817,6 +1817,23 @@ export default function App() {
   const [isQuotaExceeded, setIsQuotaExceeded] = useState(false);
   const [showRebootModal, setShowRebootModal] = useState(false);
   const [backupToLoad, setBackupToLoad] = useState<{ mappings: BoutMapping[]; matches: MatchData[] } | null>(null);
+  const [waychampEnabled, setWaychampEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('tkd_waychamp_enabled') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [waychampAutoApply, setWaychampAutoApply] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('tkd_waychamp_auto_apply') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [waychampStatusData, setWaychampStatusData] = useState<WaychampStatusResponse | null>(null);
+  const processedWaychampResultIdsRef = useRef<Set<string>>(new Set());
+  const lastWaychampScoreSyncRef = useRef<Record<string, string>>({});
 
   const handleSaveTeamLogo = (key: string, url: string) => {
     setTeamLogos(prev => ({
@@ -5047,6 +5064,217 @@ export default function App() {
     }
   };
 
+  // ============================================================================
+  // WAYCHAMP PSS / OVR BACKGROUND BRIDGE SYNC & RESULT HANDLERS
+  // ============================================================================
+  const syncWaychampRingsToServer = async () => {
+    try {
+      const activeRings = rings.filter(r => !r.isDeleted && r.ringNumber <= visibleRingsCount);
+      const eventQueue = boutQueue
+        .filter(q => !currentEventId || !q.data?.eventId || q.data.eventId === currentEventId)
+        .map(q => q.data);
+      const eventHistory = matchHistory.filter(h => !currentEventId || !h.eventId || h.eventId === currentEventId);
+      await fetch('/api/waychamp/sync-rings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          eventName: getCurrentEventName() || displayEventName || '',
+          eventDate: getCurrentEventDate() || '',
+          rings: activeRings,
+          boutQueue: eventQueue,
+          matchHistory: eventHistory,
+        }),
+      });
+    } catch {
+      // ignore network error when offline
+    }
+  };
+
+  const ackWaychampResultIds = async (ids: string[]) => {
+    if (ids.length === 0) return;
+    try {
+      await fetch('/api/waychamp/ack-result', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids }),
+      });
+    } catch {
+      // ignore
+    }
+  };
+
+  const fetchWaychampStatus = async () => {
+    try {
+      const res = await fetch('/api/waychamp/status');
+      if (!res.ok) return;
+      const json: WaychampStatusResponse = await res.json();
+      setWaychampStatusData(json);
+
+      // Sync live round scores pushed from Waychamp into active ring bouts when boutNumber matches
+      if (json.enabled && json.liveMatStatus) {
+        Object.values(json.liveMatStatus).forEach((matStat) => {
+          if (!matStat.boutNumber || (matStat.blueScore === undefined && matStat.redScore === undefined)) return;
+          const targetRing = rings.find(
+            r => !r.isDeleted && Number(r.ringNumber) === Number(matStat.ringNumber) && r.currentBout && isBoutMatch(r.currentBout.bout, matStat.boutNumber!)
+          );
+          if (!targetRing?.currentBout) return;
+
+          const roundNum = Math.min(3, Math.max(1, Number(matStat.round) || 1));
+          const scoreSig = `${targetRing.ringNumber}_${targetRing.currentBout.bout}_r${roundNum}_${matStat.blueScore ?? ''}_${matStat.redScore ?? ''}`;
+          if (lastWaychampScoreSyncRef.current[matStat.mat] === scoreSig) return;
+          lastWaychampScoreSyncRef.current[matStat.mat] = scoreSig;
+
+          const currentPts = targetRing.currentBout.points || {};
+          const nextPts = {
+            ...currentPts,
+            ...(roundNum === 1 ? {
+              ...(matStat.blueScore !== undefined ? { r1Blue: String(matStat.blueScore) } : {}),
+              ...(matStat.redScore !== undefined ? { r1Red: String(matStat.redScore) } : {}),
+            } : roundNum === 2 ? {
+              ...(matStat.blueScore !== undefined ? { r2Blue: String(matStat.blueScore) } : {}),
+              ...(matStat.redScore !== undefined ? { r2Red: String(matStat.redScore) } : {}),
+            } : {
+              ...(matStat.blueScore !== undefined ? { r3Blue: String(matStat.blueScore) } : {}),
+              ...(matStat.redScore !== undefined ? { r3Red: String(matStat.redScore) } : {}),
+            }),
+          };
+          handlePointsUpdateApp(targetRing.ringNumber, targetRing.currentBout.bout, nextPts);
+        });
+      }
+
+      // Auto-apply incoming winners if Admin enabled Auto-Apply
+      if (json.enabled && waychampAutoApply && Array.isArray(json.pendingResults) && json.pendingResults.length > 0) {
+        const ackedIds: string[] = [];
+        for (const pending of json.pendingResults) {
+          if (pending.winner === 'tie') continue;
+          if (processedWaychampResultIdsRef.current.has(pending.id)) continue;
+          const targetRing = rings.find(
+            r => !r.isDeleted && Number(r.ringNumber) === Number(pending.ringNumber) && r.currentBout && isBoutMatch(r.currentBout.bout, pending.boutNumber)
+          );
+          if (targetRing?.currentBout) {
+            processedWaychampResultIdsRef.current.add(pending.id);
+            ackedIds.push(pending.id);
+            await executeWinnerSelect(
+              targetRing.ringNumber,
+              targetRing.currentBout.bout,
+              pending.winner === 'red' ? 'Red' : 'Blue',
+              pending.winType || 'PTF'
+            );
+          }
+        }
+        if (ackedIds.length > 0) {
+          await ackWaychampResultIds(ackedIds);
+        }
+      }
+    } catch {
+      // ignore network error
+    }
+  };
+
+  const handleToggleWaychampEnabled = async (next: boolean) => {
+    setWaychampEnabled(next);
+    try {
+      localStorage.setItem('tkd_waychamp_enabled', String(next));
+    } catch {}
+    try {
+      await fetch('/api/waychamp/toggle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: next, autoApplyWinner: waychampAutoApply }),
+      });
+      if (next) {
+        await syncWaychampRingsToServer();
+      }
+      await fetchWaychampStatus();
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleToggleWaychampAutoApply = async (next: boolean) => {
+    setWaychampAutoApply(next);
+    try {
+      localStorage.setItem('tkd_waychamp_auto_apply', String(next));
+    } catch {}
+    try {
+      await fetch('/api/waychamp/toggle', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: waychampEnabled, autoApplyWinner: next }),
+      });
+      await fetchWaychampStatus();
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleApplyWaychampPendingResult = async (pending: WaychampPendingResult) => {
+    if (pending.winner === 'tie') return;
+    processedWaychampResultIdsRef.current.add(pending.id);
+    const targetRing = rings.find(
+      r => !r.isDeleted && Number(r.ringNumber) === Number(pending.ringNumber) && r.currentBout && isBoutMatch(r.currentBout.bout, pending.boutNumber)
+    );
+    const boutNumToApply = targetRing?.currentBout?.bout ?? pending.boutNumber;
+    await executeWinnerSelect(
+      pending.ringNumber,
+      boutNumToApply,
+      pending.winner === 'red' ? 'Red' : 'Blue',
+      pending.winType || 'PTF'
+    );
+    await ackWaychampResultIds([pending.id]);
+    await fetchWaychampStatus();
+  };
+
+  const handleDismissWaychampPendingResult = async (id: string) => {
+    processedWaychampResultIdsRef.current.add(id);
+    await ackWaychampResultIds([id]);
+    await fetchWaychampStatus();
+  };
+
+  // Hydrate Waychamp enabled/auto-apply settings from server (Firestore on Vercel) on mount for admins
+  useEffect(() => {
+    if (user?.role !== 'admin') return;
+    fetch('/api/waychamp/status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json: WaychampStatusResponse | null) => {
+        if (!json) return;
+        setWaychampStatusData(json);
+        if (typeof json.enabled === 'boolean') {
+          setWaychampEnabled(json.enabled);
+          try {
+            localStorage.setItem('tkd_waychamp_enabled', String(json.enabled));
+          } catch {}
+        }
+        if (typeof json.autoApplyWinner === 'boolean') {
+          setWaychampAutoApply(json.autoApplyWinner);
+          try {
+            localStorage.setItem('tkd_waychamp_auto_apply', String(json.autoApplyWinner));
+          } catch {}
+        }
+      })
+      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.role]);
+
+  // Keep server Waychamp OVR/Schedule updated across all tabs whenever rings/queue/history change
+  useEffect(() => {
+    if (user?.role !== 'admin' || !waychampEnabled) return;
+    const t = setTimeout(() => {
+      syncWaychampRingsToServer();
+    }, 250);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.role, waychampEnabled, rings, boutQueue, matchHistory, currentEventId, visibleRingsCount, displayEventName]);
+
+  // Poll incoming Waychamp traffic every 3 seconds while ON (works even outside Settings tab)
+  useEffect(() => {
+    if (user?.role !== 'admin' || !waychampEnabled) return;
+    fetchWaychampStatus();
+    const timer = setInterval(fetchWaychampStatus, 3000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.role, waychampEnabled, waychampAutoApply, rings]);
+
   const suspendActiveBout = (ringNumber: number) => {
     const ring = rings.find(r => r.ringNumber === ringNumber);
     const currentBout = ring?.currentBout;
@@ -7591,6 +7819,15 @@ export default function App() {
                 eventName={getCurrentEventName() || publicEventName || ''}
                 eventDate={getCurrentEventDate() || ''}
                 namingMode={ringNamingMode}
+                isEnabled={waychampEnabled}
+                autoApplyWinner={waychampAutoApply}
+                statusData={waychampStatusData}
+                onToggleEnabled={handleToggleWaychampEnabled}
+                onToggleAutoApply={handleToggleWaychampAutoApply}
+                onSyncNow={syncWaychampRingsToServer}
+                onRefreshStatus={fetchWaychampStatus}
+                onApplyPendingResult={handleApplyWaychampPendingResult}
+                onDismissPendingResult={handleDismissWaychampPendingResult}
               />
               <div className="bg-white p-8 rounded-2xl border border-slate-200 shadow-sm space-y-6">
                 <h3 className="text-xl font-bold flex items-center gap-2">
@@ -11192,23 +11429,22 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
                             <span className="truncate">{isShijakBtnActive ? 'Shijak!' : '4. Shijak'}</span>
                           </button>
 
-                          {/* 5. Barro - Shore (Stops Timer) */}
+                          {/* 5. Barro - Shore (Stops Timer immediately) */}
                           <button
                             type="button"
-                            onClick={() =>
-                              speakTaekwondoCommand('barro_shore', setActiveVoicePhase, () => {
-                                if (isRingTimerRunningRef.current) {
-                                  onStopTimerRef.current?.();
-                                }
-                              })
-                            }
+                            onClick={() => {
+                              if (isRingTimerRunning || timerState?.isRunning) {
+                                onStopTimer?.();
+                              }
+                              speakTaekwondoCommand('barro_shore', setActiveVoicePhase);
+                            }}
                             className={cn(
                               "min-h-[38px] sm:min-h-[42px] py-1.5 px-2 rounded-xl font-black text-[10px] sm:text-xs uppercase tracking-wide transition-all flex items-center justify-center gap-1 border-2 shadow-sm cursor-pointer active:scale-95",
                               isBarroBtnActive
                                 ? "bg-amber-600 text-white border-amber-600"
                                 : "bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-600 hover:text-white hover:border-amber-600"
                             )}
-                            title="Play Barro → 0.6s → Shore! and stop the match timer"
+                            title="Stop the match timer and play Barro → 0.6s → Shore!"
                           >
                             <Volume2 size={13} className={isBarroBtnActive ? 'animate-pulse shrink-0' : 'shrink-0'} />
                             <span className="truncate">

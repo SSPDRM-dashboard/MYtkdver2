@@ -1,0 +1,1345 @@
+import crypto from "crypto";
+import fs from "fs";
+import path from "path";
+import type { IncomingMessage, ServerResponse } from "http";
+
+interface WaychampLogEntry {
+  id: string;
+  timestamp: string;
+  endpoint: "ovr" | "match-action" | "schedule" | "result" | "events-listener";
+  method: string;
+  path: string;
+  query: Record<string, string>;
+  mat: string;
+  body: any;
+  summary: string;
+}
+
+interface WaychampMatStatus {
+  mat: string;
+  ringNumber: number;
+  connected: boolean;
+  lastSeenAt: string;
+  lastAction: string;
+  eventType?: string;
+  boutNumber?: string;
+  internalId?: string;
+  phase?: string;
+  round?: number | string;
+  timer?: string | number;
+  blueName?: string;
+  redName?: string;
+  blueScore?: number;
+  redScore?: number;
+  blueGamJeom?: number;
+  redGamJeom?: number;
+  blueRoundsWon?: number;
+  redRoundsWon?: number;
+  blueBodyLevel?: number;
+  blueHeadLevel?: number;
+  bluePunchLevel?: number;
+  redBodyLevel?: number;
+  redHeadLevel?: number;
+  redPunchLevel?: number;
+  winner?: "blue" | "red" | "tie" | null;
+  winType?: string;
+  rawPayload?: any;
+}
+
+interface WaychampPendingResult {
+  id: string;
+  receivedAt: string;
+  mat: string;
+  ringNumber: number;
+  boutNumber: string;
+  winner: "blue" | "red" | "tie";
+  winType?: string;
+  blueScore?: number;
+  redScore?: number;
+  blueGamJeom?: number;
+  redGamJeom?: number;
+  blueRoundsWon?: number;
+  redRoundsWon?: number;
+  round?: number | string;
+  eventName?: string;
+  eventDate?: string;
+  rawPayload?: any;
+}
+
+interface WaychampPersistedState {
+  enabled: boolean;
+  autoApplyWinner: boolean;
+  eventName: string;
+  eventDate: string;
+  lastSyncedAt: string | null;
+  liveMatStatus: Record<string, WaychampMatStatus>;
+  incomingLogs: WaychampLogEntry[];
+  pendingResults: WaychampPendingResult[];
+}
+
+interface ParsedWaychampPayload {
+  boutNumber?: string;
+  internalId?: string;
+  phase?: string;
+  round?: any;
+  timer?: any;
+  eventType?: string;
+  blueName?: string;
+  redName?: string;
+  blueScore?: number;
+  redScore?: number;
+  blueGamJeom?: number;
+  redGamJeom?: number;
+  blueRoundsWon?: number;
+  redRoundsWon?: number;
+  blueBodyLevel?: number;
+  blueHeadLevel?: number;
+  bluePunchLevel?: number;
+  redBodyLevel?: number;
+  redHeadLevel?: number;
+  redPunchLevel?: number;
+  winner?: "blue" | "red" | "tie" | null;
+  winType?: string;
+  action: string;
+  eventName?: string;
+  eventDate?: string;
+}
+
+interface FirebaseRuntimeConfig {
+  projectId: string;
+  databaseId: string;
+  apiKey?: string;
+}
+
+const DEFAULT_WAYCHAMP_STATE: WaychampPersistedState = {
+  enabled: false,
+  autoApplyWinner: false,
+  eventName: "",
+  eventDate: "",
+  lastSyncedAt: null,
+  liveMatStatus: {},
+  incomingLogs: [],
+  pendingResults: [],
+};
+
+const MAX_BODY_BYTES = 256 * 1024;
+const MAX_LOGS = 30;
+const MAX_PENDING_RESULTS = 30;
+const MAX_RAW_PAYLOAD_CHARS = 1800;
+
+let cachedFbConfig: FirebaseRuntimeConfig | null = null;
+
+function getFirebaseConfig(): FirebaseRuntimeConfig {
+  if (cachedFbConfig) return cachedFbConfig;
+  let fileCfg: Partial<Record<string, string>> = {};
+  const candidates = [
+    path.join(process.cwd(), "firebase-applet-config.json"),
+    path.join(process.cwd(), "..", "firebase-applet-config.json"),
+  ];
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) {
+        fileCfg = JSON.parse(fs.readFileSync(p, "utf8"));
+        break;
+      }
+    } catch {
+      // ignore and fall back to env vars
+    }
+  }
+  const projectId = (process.env.FIREBASE_PROJECT_ID || fileCfg.projectId || "").trim();
+  const databaseId = (process.env.FIREBASE_DATABASE_ID || fileCfg.firestoreDatabaseId || "(default)").trim();
+  const apiKey = (process.env.FIREBASE_API_KEY || fileCfg.apiKey || "").trim() || undefined;
+  if (!projectId) {
+    throw new Error("Missing Firebase projectId for Waychamp API bridge.");
+  }
+  cachedFbConfig = { projectId, databaseId, apiKey };
+  return cachedFbConfig;
+}
+
+function getFirestoreBaseUrl(): { base: string; keyQuery: string; docPrefix: string } {
+  const cfg = getFirebaseConfig();
+  const docPrefix = `projects/${cfg.projectId}/databases/${cfg.databaseId}/documents`;
+  const base = `https://firestore.googleapis.com/v1/${docPrefix}`;
+  const keyQuery = cfg.apiKey ? `?key=${encodeURIComponent(cfg.apiKey)}` : "";
+  return { base, keyQuery, docPrefix };
+}
+
+// Firestore REST value conversion helpers
+function fromFirestoreValue(v: any): any {
+  if (!v || typeof v !== "object") return undefined;
+  if ("nullValue" in v) return null;
+  if ("booleanValue" in v) return Boolean(v.booleanValue);
+  if ("integerValue" in v) return Number(v.integerValue);
+  if ("doubleValue" in v) return Number(v.doubleValue);
+  if ("stringValue" in v) return String(v.stringValue);
+  if ("timestampValue" in v) return String(v.timestampValue);
+  if ("arrayValue" in v) {
+    const values = Array.isArray(v.arrayValue?.values) ? v.arrayValue.values : [];
+    return values.map(fromFirestoreValue);
+  }
+  if ("mapValue" in v) {
+    const out: Record<string, any> = {};
+    const fields = v.mapValue?.fields || {};
+    for (const [k, fv] of Object.entries(fields)) {
+      out[k] = fromFirestoreValue(fv);
+    }
+    return out;
+  }
+  return undefined;
+}
+
+function encodeFirestoreMap(obj: any): any {
+  if (obj === null || obj === undefined) return { nullValue: null };
+  if (typeof obj === "boolean") return { booleanValue: obj };
+  if (typeof obj === "number") {
+    if (!Number.isFinite(obj)) return { nullValue: null };
+    return Number.isInteger(obj) ? { integerValue: String(obj) } : { doubleValue: obj };
+  }
+  if (typeof obj === "string") return { stringValue: obj };
+  if (Array.isArray(obj)) {
+    return {
+      arrayValue: {
+        values: obj.filter((x) => x !== undefined).map(encodeFirestoreMap),
+      },
+    };
+  }
+  if (typeof obj === "object") {
+    const fields: Record<string, any> = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (v === undefined) continue;
+      fields[k] = encodeFirestoreMap(v);
+    }
+    return { mapValue: { fields } };
+  }
+  return { stringValue: String(obj) };
+}
+
+function decodeDocFields(doc: any): Record<string, any> | null {
+  if (!doc || !doc.fields || typeof doc.fields !== "object") return null;
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(doc.fields)) {
+    out[k] = fromFirestoreValue(v);
+  }
+  return out;
+}
+
+async function batchGetSyncDocs(keys: string[]): Promise<Record<string, any>> {
+  const { base, keyQuery, docPrefix } = getFirestoreBaseUrl();
+  const documents = keys.map((k) => `${docPrefix}/sync/${k}`);
+  const resp = await fetch(`${base}:batchGet${keyQuery}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ documents }),
+  });
+  if (!resp.ok) {
+    throw new Error(`Firestore batchGet failed (${resp.status})`);
+  }
+  const rows: any[] = await resp.json();
+  const out: Record<string, any> = {};
+  for (const row of rows) {
+    if (!row?.found?.name) continue;
+    const parts = String(row.found.name).split("/");
+    const docKey = parts[parts.length - 1];
+    const decoded = decodeDocFields(row.found);
+    out[docKey] = decoded && "value" in decoded ? decoded.value : decoded;
+  }
+  return out;
+}
+
+async function saveWaychampState(state: WaychampPersistedState): Promise<void> {
+  const { base, keyQuery } = getFirestoreBaseUrl();
+  const sanitized: WaychampPersistedState = {
+    enabled: Boolean(state.enabled),
+    autoApplyWinner: Boolean(state.autoApplyWinner),
+    eventName: String(state.eventName || "").slice(0, 200),
+    eventDate: String(state.eventDate || "").slice(0, 50),
+    lastSyncedAt: state.lastSyncedAt || null,
+    liveMatStatus: state.liveMatStatus && typeof state.liveMatStatus === "object" ? state.liveMatStatus : {},
+    incomingLogs: Array.isArray(state.incomingLogs) ? state.incomingLogs.slice(0, MAX_LOGS) : [],
+    pendingResults: Array.isArray(state.pendingResults) ? state.pendingResults.slice(0, MAX_PENDING_RESULTS) : [],
+  };
+  const sep = keyQuery ? "&" : "?";
+  const resp = await fetch(`${base}/sync/tkd_waychamp_state${keyQuery}${sep}updateMask.fieldPaths=value`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      fields: {
+        value: encodeFirestoreMap(sanitized),
+      },
+    }),
+  });
+  if (!resp.ok) {
+    throw new Error(`Firestore saveWaychampState failed (${resp.status})`);
+  }
+}
+
+async function fetchMatchHistoryForEvent(eventId: string | null): Promise<any[]> {
+  const { base, keyQuery } = getFirestoreBaseUrl();
+  const structuredQuery: any = {
+    from: [{ collectionId: "matchHistory" }],
+    limit: 500,
+  };
+  if (eventId) {
+    structuredQuery.where = {
+      fieldFilter: {
+        field: { fieldPath: "eventId" },
+        op: "EQUAL",
+        value: { stringValue: eventId },
+      },
+    };
+  }
+  const resp = await fetch(`${base}:runQuery${keyQuery}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ structuredQuery }),
+  });
+  if (!resp.ok) return [];
+  const rows: any[] = await resp.json();
+  const items: any[] = [];
+  for (const r of rows) {
+    if (!r?.document) continue;
+    const fields = decodeDocFields(r.document);
+    if (fields) items.push(fields);
+  }
+  return items;
+}
+
+function hydrateState(raw: any): WaychampPersistedState {
+  if (!raw || typeof raw !== "object") {
+    return { ...DEFAULT_WAYCHAMP_STATE, liveMatStatus: {}, incomingLogs: [], pendingResults: [] };
+  }
+  return {
+    enabled: Boolean(raw.enabled),
+    autoApplyWinner: Boolean(raw.autoApplyWinner),
+    eventName: typeof raw.eventName === "string" ? raw.eventName : "",
+    eventDate: typeof raw.eventDate === "string" ? raw.eventDate : "",
+    lastSyncedAt: typeof raw.lastSyncedAt === "string" ? raw.lastSyncedAt : null,
+    liveMatStatus: raw.liveMatStatus && typeof raw.liveMatStatus === "object" && !Array.isArray(raw.liveMatStatus)
+      ? raw.liveMatStatus
+      : {},
+    incomingLogs: Array.isArray(raw.incomingLogs) ? raw.incomingLogs.slice(0, MAX_LOGS) : [],
+    pendingResults: Array.isArray(raw.pendingResults) ? raw.pendingResults.slice(0, MAX_PENDING_RESULTS) : [],
+  };
+}
+
+function loadContextFromDocs(docs: Record<string, any>) {
+  const wc = hydrateState(docs.tkd_waychamp_state);
+  const allRings: any[] = Array.isArray(docs.tkd_rings) ? docs.tkd_rings : [];
+  const visibleRingsCount = Number(docs.tkd_visible_rings_count) > 0 ? Number(docs.tkd_visible_rings_count) : 12;
+  const rings = allRings.filter((r) => r && !r.isDeleted && Number(r.ringNumber) <= visibleRingsCount);
+  const events: any[] = Array.isArray(docs.tkd_events_v3) ? docs.tkd_events_v3 : [];
+  const currentEventId: string | null = typeof docs.tkd_current_event_v3 === "string" ? docs.tkd_current_event_v3 : null;
+  const currentEvent = currentEventId ? events.find((e) => e && e.id === currentEventId) : null;
+  const displayEventName = typeof docs.tkd_display_event_name === "string" ? docs.tkd_display_event_name : "";
+  const rawQueue: any[] = Array.isArray(docs.tkd_bout_queue) ? docs.tkd_bout_queue : [];
+  const boutQueue = rawQueue
+    .filter((q) => q && q.data && (!currentEventId || !q.data.eventId || q.data.eventId === currentEventId))
+    .map((q) => q.data);
+
+  const eventName = String(currentEvent?.name || displayEventName || wc.eventName || "");
+  const eventDate = String(currentEvent?.eventDate || wc.eventDate || "");
+
+  return { wc, rings, boutQueue, currentEventId, eventName, eventDate };
+}
+
+function clampRawPayload(val: any): any {
+  if (val === null || val === undefined) return {};
+  try {
+    const s = JSON.stringify(val);
+    if (s.length <= MAX_RAW_PAYLOAD_CHARS) return val;
+    return { _truncated: true, preview: s.slice(0, MAX_RAW_PAYLOAD_CHARS) };
+  } catch {
+    return { _unserializable: true };
+  }
+}
+
+function escapeHtml(input: string): string {
+  return String(input || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function getHeader(req: IncomingMessage, name: string): string {
+  const raw = req.headers[name.toLowerCase()];
+  if (Array.isArray(raw)) return raw[0] || "";
+  return typeof raw === "string" ? raw : "";
+}
+
+function getSafeBaseUrl(req: IncomingMessage): string {
+  const rawHost = String(getHeader(req, "x-forwarded-host") || getHeader(req, "host") || "localhost:3000")
+    .split(",")[0]
+    .trim();
+  const safeHost = /^[a-zA-Z0-9.-]+(:\d+)?$/.test(rawHost) ? rawHost : "localhost:3000";
+  const rawProto = String(getHeader(req, "x-forwarded-proto") || "https").split(",")[0].trim().toLowerCase();
+  const safeProto = rawProto === "http" ? "http" : "https";
+  return `${safeProto}://${safeHost}`;
+}
+
+function setCorsHeaders(res: ServerResponse) {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Requested-With, Accept");
+  res.setHeader("Cache-Control", "no-store, max-age=0");
+}
+
+function sendJson(res: ServerResponse, statusCode: number, data: any) {
+  res.statusCode = statusCode;
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.end(JSON.stringify(data));
+}
+
+function sendHtml(res: ServerResponse, statusCode: number, html: string) {
+  res.statusCode = statusCode;
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.end(html);
+}
+
+async function readRequestBody(req: any): Promise<any> {
+  if (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS") return {};
+  if (req.body !== undefined && req.body !== null) {
+    if (typeof req.body === "object" && !Buffer.isBuffer(req.body)) return req.body;
+    const str = Buffer.isBuffer(req.body) ? req.body.toString("utf8") : String(req.body);
+    const trimmed = str.trim();
+    if (!trimmed) return {};
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return { rawText: trimmed.slice(0, MAX_RAW_PAYLOAD_CHARS) };
+    }
+  }
+  return await new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    req.on("data", (chunk: Buffer) => {
+      total += chunk.length;
+      if (total <= MAX_BODY_BYTES) chunks.push(chunk);
+    });
+    req.on("end", () => {
+      const text = Buffer.concat(chunks).toString("utf8").trim();
+      if (!text) return resolve({});
+      try {
+        resolve(JSON.parse(text));
+      } catch {
+        resolve({ rawText: text.slice(0, MAX_RAW_PAYLOAD_CHARS) });
+      }
+    });
+    req.on("error", () => resolve({}));
+  });
+}
+
+function parseRouteAndQuery(req: IncomingMessage): { pathname: string; query: Record<string, string>; originalUrl: string } {
+  const rawUrl = req.url || "/api/waychamp";
+  const parsed = new URL(rawUrl, "http://localhost");
+  const query: Record<string, string> = {};
+  parsed.searchParams.forEach((v, k) => {
+    if (k !== "__path") query[k] = v;
+  });
+  const rewrittenPath = parsed.searchParams.get("__path");
+  let pathname = (rewrittenPath || parsed.pathname || "/api/waychamp").trim();
+  if (!pathname.startsWith("/")) pathname = `/${pathname}`;
+  // Collapse trailing slashes except root
+  if (pathname.length > 1) pathname = pathname.replace(/\/+$/, "");
+  const qs = new URLSearchParams(query).toString();
+  const originalUrl = qs ? `${pathname}?${qs}` : pathname;
+  return { pathname, query, originalUrl };
+}
+
+function verifyWaychampApiKey(req: IncomingMessage, res: ServerResponse, query: Record<string, string>): boolean {
+  const expectedKey = process.env.WAYCHAMP_API_KEY?.trim();
+  if (!expectedKey) return true;
+
+  const headerKey = getHeader(req, "x-api-key").trim();
+  const authHeader = getHeader(req, "authorization").trim();
+  const bearerKey = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
+  const queryKey = (query.apiKey || "").trim();
+  const provided = headerKey || bearerKey || queryKey;
+
+  if (!provided) {
+    sendJson(res, 401, {
+      status: "unauthorized",
+      message: "Missing Waychamp API key. Provide X-API-Key, Authorization: Bearer <key>, or ?apiKey=<key>.",
+    });
+    return false;
+  }
+
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expectedKey);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    sendJson(res, 403, {
+      status: "forbidden",
+      message: "Invalid Waychamp API key.",
+    });
+    return false;
+  }
+  return true;
+}
+
+function resolveMatAndRing(rawMat: any): { mat: string; ringNumber: number } {
+  const str = String(rawMat ?? "").trim().toUpperCase();
+  if (!str) return { mat: "A", ringNumber: 1 };
+  const cleaned = str.replace(/^(MAT|COURT|RING)\s*/i, "").trim();
+  if (/^[A-Z]$/.test(cleaned)) {
+    return { mat: cleaned, ringNumber: cleaned.charCodeAt(0) - 64 };
+  }
+  const numMatch = cleaned.match(/\d+/);
+  if (numMatch) {
+    const n = Math.max(1, parseInt(numMatch[0], 10));
+    const letter = n >= 1 && n <= 26 ? String.fromCharCode(64 + n) : String(n);
+    return { mat: letter, ringNumber: n };
+  }
+  return { mat: cleaned || "A", ringNumber: 1 };
+}
+
+function hasExplicitMat(pathMat: string | undefined, query: Record<string, string>, body: any): boolean {
+  const b = body && typeof body === "object" ? body : {};
+  return Boolean(
+    pathMat ??
+      query.mat ?? query.Mat ?? query.court ?? query.Court ?? query.ring ?? query.Ring ?? query.field ??
+      b.mat ?? b.Mat ?? b.court ?? b.Court ?? b.ring ?? b.Ring ?? b.field ?? b.matName ?? b.courtName
+  );
+}
+
+function extractMat(pathMat: string | undefined, query: Record<string, string>, body: any): { mat: string; ringNumber: number } {
+  const b = body && typeof body === "object" ? body : {};
+  const candidate =
+    pathMat ??
+    query.mat ?? query.Mat ?? query.court ?? query.Court ?? query.ring ?? query.Ring ?? query.field ??
+    b.mat ?? b.Mat ?? b.court ?? b.Court ?? b.ring ?? b.Ring ?? b.field ?? b.matName ?? b.courtName ?? "";
+  return resolveMatAndRing(candidate);
+}
+
+function resolveMatFromMatchNumber(rings: any[], boutQueue: any[], matchNumber?: string): { mat: string; ringNumber: number } | null {
+  if (!matchNumber) return null;
+  const normalized = String(matchNumber).trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+  if (!normalized) return null;
+
+  for (const r of rings) {
+    const cb = r?.currentBout?.bout ? String(r.currentBout.bout).trim().toUpperCase().replace(/[^A-Z0-9]/g, "") : "";
+    if (cb && cb === normalized) {
+      const rNum = Math.max(1, Number(r.ringNumber) || 1);
+      return { mat: rNum >= 1 && rNum <= 26 ? String.fromCharCode(64 + rNum) : String(rNum), ringNumber: rNum };
+    }
+  }
+  for (const qb of boutQueue) {
+    const qBout = qb?.bout ? String(qb.bout).trim().toUpperCase().replace(/[^A-Z0-9]/g, "") : "";
+    if (qBout && qBout === normalized && qb.ring) {
+      const rNum = Math.max(1, Number(qb.ring) || 1);
+      return { mat: rNum >= 1 && rNum <= 26 ? String.fromCharCode(64 + rNum) : String(rNum), ringNumber: rNum };
+    }
+  }
+  const prefixMatch = String(matchNumber).trim().toUpperCase().match(/^([A-L])\d+$/);
+  if (prefixMatch) {
+    const letter = prefixMatch[1];
+    return { mat: letter, ringNumber: letter.charCodeAt(0) - 64 };
+  }
+  return null;
+}
+
+function extractMatWithFallback(
+  pathMat: string | undefined,
+  query: Record<string, string>,
+  body: any,
+  rings: any[],
+  boutQueue: any[],
+  matchNumber?: string
+): { mat: string; ringNumber: number } {
+  if (hasExplicitMat(pathMat, query, body)) {
+    return extractMat(pathMat, query, body);
+  }
+  return resolveMatFromMatchNumber(rings, boutQueue, matchNumber) || { mat: "A", ringNumber: 1 };
+}
+
+function parseOptionalNumber(val: any): number | undefined {
+  if (val === undefined || val === null || val === "") return undefined;
+  const num = Number(val);
+  return Number.isFinite(num) ? num : undefined;
+}
+
+function parseWaychampPayload(body: any, query: Record<string, string>): ParsedWaychampPayload {
+  const src = body && typeof body === "object" && Object.keys(body).length > 0 ? body : query;
+  if (!src || typeof src !== "object") return { action: "update" };
+
+  const blueScoreRaw = src.bluePoints ?? src.blueScore ?? src.chungScore ?? src.blue_score ?? src.scoreBlue ?? src.blue?.score;
+  const redScoreRaw = src.redPoints ?? src.redScore ?? src.hongScore ?? src.red_score ?? src.scoreRed ?? src.red?.score;
+  const blueGjRaw = src.bluePenalties ?? src.blueGamJeom ?? src.chungGamJeom ?? src.blue_gamjeom ?? src.bluePenalty ?? src.blue?.gamJeom;
+  const redGjRaw = src.redPenalties ?? src.redGamJeom ?? src.hongGamJeom ?? src.red_gamjeom ?? src.redPenalty ?? src.red?.gamJeom;
+  const blueRwRaw = src.blueRoundWins ?? src.blueRoundsWon ?? src.chungRoundsWon ?? src.blueRounds ?? src.blue?.roundsWon;
+  const redRwRaw = src.redRoundWins ?? src.redRoundsWon ?? src.hongRoundsWon ?? src.redRounds ?? src.red?.roundsWon;
+
+  const blueBodyLvlRaw = src.blueBodyLevel ?? src.category?.bodyLevel;
+  const blueHeadLvlRaw = src.blueHeadLevel ?? src.category?.headLevel;
+  const bluePunchLvlRaw = src.bluePunchLevel ?? src.category?.punchLevel;
+  const redBodyLvlRaw = src.redBodyLevel ?? src.category?.bodyLevel;
+  const redHeadLvlRaw = src.redHeadLevel ?? src.category?.headLevel;
+  const redPunchLvlRaw = src.redPunchLevel ?? src.category?.punchLevel;
+
+  const roundRaw = src.roundNumber ?? src.roundnumber ?? src.round ?? src.currentRound;
+  const timerRaw = src.roundTimestampStr ?? src.timer ?? src.timeRemaining ?? src.clock ?? src.remainingSeconds;
+  const boutRaw = src.matchNumber ?? src.machnumber ?? src.boutNumber ?? src.bout ?? src.matchNo ?? src.matchId ?? src.MatchNumber;
+  const eventTypeRaw = typeof src.eventType === "string" ? src.eventType.trim() : undefined;
+  const actionRaw = eventTypeRaw ?? src.action ?? src.event ?? src.type ?? src.status ?? src.Action ?? "update";
+  const winTypeRaw = src.matchFinalDecision ?? src.winType ?? src.win_type ?? src.decision ?? src.resultType ?? src.winReason;
+
+  let winner: "blue" | "red" | "tie" | null = null;
+  const winnerRaw = String(src.matchWinner ?? src.winner ?? src.winnerSide ?? src.Winner ?? "").trim().toLowerCase();
+  if (winnerRaw === "blue" || winnerRaw === "chung" || winnerRaw === "b" || winnerRaw === "1") winner = "blue";
+  else if (winnerRaw === "red" || winnerRaw === "hong" || winnerRaw === "r" || winnerRaw === "2") winner = "red";
+  else if (winnerRaw === "tie" || winnerRaw === "draw") winner = "tie";
+
+  return {
+    boutNumber: boutRaw !== undefined && boutRaw !== null && String(boutRaw).trim() !== "" ? String(boutRaw).trim() : undefined,
+    internalId: src.internalId ? String(src.internalId).trim() : undefined,
+    phase: src.phase ? String(src.phase).trim() : undefined,
+    round: roundRaw,
+    timer: typeof timerRaw === "string" ? timerRaw.trim() : timerRaw,
+    eventType: eventTypeRaw,
+    blueName: typeof src.blueAthlete?.name === "string" ? src.blueAthlete.name.trim() : undefined,
+    redName: typeof src.redAthlete?.name === "string" ? src.redAthlete.name.trim() : undefined,
+    blueScore: parseOptionalNumber(blueScoreRaw),
+    redScore: parseOptionalNumber(redScoreRaw),
+    blueGamJeom: parseOptionalNumber(blueGjRaw),
+    redGamJeom: parseOptionalNumber(redGjRaw),
+    blueRoundsWon: parseOptionalNumber(blueRwRaw),
+    redRoundsWon: parseOptionalNumber(redRwRaw),
+    blueBodyLevel: parseOptionalNumber(blueBodyLvlRaw),
+    blueHeadLevel: parseOptionalNumber(blueHeadLvlRaw),
+    bluePunchLevel: parseOptionalNumber(bluePunchLvlRaw),
+    redBodyLevel: parseOptionalNumber(redBodyLvlRaw),
+    redHeadLevel: parseOptionalNumber(redHeadLvlRaw),
+    redPunchLevel: parseOptionalNumber(redPunchLvlRaw),
+    winner,
+    winType: winTypeRaw ? String(winTypeRaw).trim().toUpperCase() : undefined,
+    action: String(actionRaw).trim() || "update",
+    eventName: src.eventName ? String(src.eventName) : undefined,
+    eventDate: src.eventDate ? String(src.eventDate) : undefined,
+  };
+}
+
+function formatBoutForWaychamp(
+  b: any,
+  ringNumber: number,
+  statusLabel: string,
+  eventName: string,
+  eventDate: string,
+  extra?: { winner?: string; winType?: string }
+) {
+  const letter = ringNumber >= 1 && ringNumber <= 26 ? String.fromCharCode(64 + ringNumber) : String(ringNumber);
+  return {
+    matchNumber: String(b.bout ?? ""),
+    boutNumber: String(b.bout ?? ""),
+    mat: letter,
+    ring: ringNumber,
+    status: statusLabel,
+    category: String(b.category ?? ""),
+    stage: String(b.stage ?? ""),
+    eventName,
+    eventDate,
+    blue: {
+      name: String(b.blue_name ?? ""),
+      club: String(b.blue_club ?? ""),
+      country: String(b.blue_club ?? ""),
+    },
+    red: {
+      name: String(b.red_name ?? ""),
+      club: String(b.red_club ?? ""),
+      country: String(b.red_club ?? ""),
+    },
+    blueName: String(b.blue_name ?? ""),
+    blueClub: String(b.blue_club ?? ""),
+    redName: String(b.red_name ?? ""),
+    redClub: String(b.red_club ?? ""),
+    ...(extra?.winner ? { winner: extra.winner } : {}),
+    ...(extra?.winType ? { winType: extra.winType } : {}),
+  };
+}
+
+function buildRingBoutsList(rings: any[], boutQueue: any[], ringNumber: number, eventName: string, eventDate: string) {
+  const ringObj = rings.find((r: any) => Number(r.ringNumber) === ringNumber);
+  const bouts: any[] = [];
+  const seen = new Set<string>();
+
+  const pushUnique = (b: any, statusLabel: string) => {
+    if (!b || !b.bout) return;
+    const key = `${ringNumber}_${String(b.bout).trim().toUpperCase()}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    bouts.push(formatBoutForWaychamp(b, ringNumber, statusLabel, eventName, eventDate));
+  };
+
+  if (ringObj) {
+    pushUnique(ringObj.currentBout, "LIVE");
+    pushUnique(ringObj.onDeck, "ON_DECK");
+    pushUnique(ringObj.inTheHole, "IN_THE_HOLE");
+  }
+  for (const qb of boutQueue) {
+    if (Number(qb.ring) === ringNumber) pushUnique(qb, "QUEUED");
+  }
+  return { ringObj, bouts };
+}
+
+function formatRingForWaychamp(
+  rings: any[],
+  boutQueue: any[],
+  mat: string,
+  ringNumber: number,
+  eventName: string,
+  eventDate: string,
+  includeAllMats: boolean
+) {
+  const { bouts } = buildRingBoutsList(rings, boutQueue, ringNumber, eventName, eventDate);
+  const payload: Record<string, any> = {
+    status: "ok",
+    connected: true,
+    supplier: "Waychamp",
+    system: "MY-TKD",
+    eventName,
+    eventDate,
+    mat,
+    ringNumber,
+    currentMatch: bouts[0] || null,
+    matches: bouts,
+    timestamp: new Date().toISOString(),
+  };
+
+  if (includeAllMats) {
+    payload.mats = rings.map((r: any) => {
+      const rNum = Number(r.ringNumber) || 1;
+      const rLetter = rNum >= 1 && rNum <= 26 ? String.fromCharCode(64 + rNum) : String(rNum);
+      const list = buildRingBoutsList(rings, boutQueue, rNum, eventName, eventDate).bouts;
+      return {
+        mat: rLetter,
+        ringNumber: rNum,
+        currentMatch: list[0] || null,
+        matches: list,
+      };
+    });
+  }
+
+  return payload;
+}
+
+function applyIncomingUpdateToState(
+  state: WaychampPersistedState,
+  rings: any[],
+  method: string,
+  originalUrl: string,
+  query: Record<string, string>,
+  body: any,
+  endpoint: WaychampLogEntry["endpoint"],
+  mat: string,
+  ringNumber: number,
+  parsed: ParsedWaychampPayload,
+  eventName: string,
+  eventDate: string
+) {
+  const nowIso = new Date().toISOString();
+  const prev = state.liveMatStatus[mat];
+  const ringObj = rings.find((r: any) => Number(r.ringNumber) === ringNumber);
+  const resolvedBout =
+    parsed.boutNumber ?? prev?.boutNumber ?? (ringObj?.currentBout?.bout ? String(ringObj.currentBout.bout) : undefined);
+
+  state.liveMatStatus[mat] = {
+    mat,
+    ringNumber,
+    connected: true,
+    lastSeenAt: nowIso,
+    lastAction:
+      endpoint === "ovr" && method === "GET"
+        ? "OVR Poll / Connection Check"
+        : parsed.action || (endpoint === "result" ? "Match Result" : `HTTP Match Action (${method})`),
+    eventType: parsed.eventType ?? prev?.eventType,
+    boutNumber: resolvedBout,
+    internalId: parsed.internalId ?? prev?.internalId,
+    phase: parsed.phase ?? prev?.phase,
+    round: parsed.round ?? prev?.round,
+    timer: parsed.timer ?? prev?.timer,
+    blueName: parsed.blueName ?? prev?.blueName,
+    redName: parsed.redName ?? prev?.redName,
+    blueScore: parsed.blueScore ?? prev?.blueScore,
+    redScore: parsed.redScore ?? prev?.redScore,
+    blueGamJeom: parsed.blueGamJeom ?? prev?.blueGamJeom,
+    redGamJeom: parsed.redGamJeom ?? prev?.redGamJeom,
+    blueRoundsWon: parsed.blueRoundsWon ?? prev?.blueRoundsWon,
+    redRoundsWon: parsed.redRoundsWon ?? prev?.redRoundsWon,
+    blueBodyLevel: parsed.blueBodyLevel ?? prev?.blueBodyLevel,
+    blueHeadLevel: parsed.blueHeadLevel ?? prev?.blueHeadLevel,
+    bluePunchLevel: parsed.bluePunchLevel ?? prev?.bluePunchLevel,
+    redBodyLevel: parsed.redBodyLevel ?? prev?.redBodyLevel,
+    redHeadLevel: parsed.redHeadLevel ?? prev?.redHeadLevel,
+    redPunchLevel: parsed.redPunchLevel ?? prev?.redPunchLevel,
+    winner: parsed.winner ?? (method !== "GET" ? null : prev?.winner) ?? null,
+    winType: parsed.winType ?? prev?.winType,
+    rawPayload: clampRawPayload(method === "GET" ? query : body),
+  };
+
+  if (parsed.winner && resolvedBout) {
+    const alreadyPending = state.pendingResults.some(
+      (r) => r.mat === mat && r.boutNumber === resolvedBout && r.winner === parsed.winner
+    );
+    if (!alreadyPending) {
+      state.pendingResults.unshift({
+        id: `wc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        receivedAt: nowIso,
+        mat,
+        ringNumber,
+        boutNumber: resolvedBout,
+        winner: parsed.winner,
+        winType: parsed.winType,
+        blueScore: parsed.blueScore,
+        redScore: parsed.redScore,
+        blueGamJeom: parsed.blueGamJeom,
+        redGamJeom: parsed.redGamJeom,
+        blueRoundsWon: parsed.blueRoundsWon,
+        redRoundsWon: parsed.redRoundsWon,
+        round: parsed.round,
+        eventName: parsed.eventName || eventName,
+        eventDate: parsed.eventDate || eventDate,
+        rawPayload: clampRawPayload(method === "GET" ? query : body),
+      });
+      if (state.pendingResults.length > MAX_PENDING_RESULTS) {
+        state.pendingResults.length = MAX_PENDING_RESULTS;
+      }
+    }
+  }
+
+  state.incomingLogs.unshift({
+    id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    timestamp: nowIso,
+    endpoint,
+    method,
+    path: originalUrl,
+    query,
+    mat,
+    body: clampRawPayload(body),
+    summary:
+      endpoint === "ovr" && method === "GET"
+        ? `Mat ${mat} (Ring ${ringNumber}) OVR GET / Connection`
+        : `Mat ${mat} (Ring ${ringNumber}) ${parsed.action || endpoint}${resolvedBout ? ` #${resolvedBout}` : ""}${
+            parsed.round !== undefined ? ` R${parsed.round}` : ""
+          }${parsed.winner ? ` — Winner: ${parsed.winner.toUpperCase()}${parsed.winType ? ` (${parsed.winType})` : ""}` : ""}`,
+  });
+  if (state.incomingLogs.length > MAX_LOGS) {
+    state.incomingLogs.length = MAX_LOGS;
+  }
+
+  return { nowIso, resolvedBout };
+}
+
+function buildOpenApiSpec(baseUrl: string) {
+  const authConfigured = Boolean(process.env.WAYCHAMP_API_KEY?.trim());
+  return {
+    openapi: "3.0.3",
+    info: {
+      title: "MY-TKD ↔ Waychamp PSS / OVR Integration API",
+      version: "1.1.0",
+      description:
+        "REST API linking Waychamp PSS / OVR desktop software with the MY-TKD Tournament Management System (Firestore-backed serverless endpoints).",
+    },
+    servers: [{ url: baseUrl }],
+    ...(authConfigured
+      ? {
+          components: {
+            securitySchemes: {
+              ApiKeyHeader: { type: "apiKey", in: "header", name: "X-API-Key" },
+              BearerAuth: { type: "http", scheme: "bearer" },
+            },
+          },
+          security: [{ ApiKeyHeader: [] }, { BearerAuth: [] }],
+        }
+      : {}),
+    paths: {
+      "/events-listener/ping": {
+        get: { summary: "Waychamp PSS Event Listener — Ping", responses: { "200": { description: "Available" }, "503": { description: "Disabled" } } },
+      },
+      "/events-listener/new-match-configured": {
+        post: { summary: "Waychamp PSS Event Listener — New Match Configured", responses: { "200": { description: "Received" } } },
+      },
+      "/events-listener/new-match-event": {
+        post: { summary: "Waychamp PSS Event Listener — New Match Event", responses: { "200": { description: "Received" } } },
+      },
+      "/api/waychamp/health": {
+        get: { summary: "Health & Discovery", responses: { "200": { description: "Connected" } } },
+      },
+      "/api/waychamp/ovr": {
+        get: { summary: "OVR Pull — Active & Queued Bouts", responses: { "200": { description: "OK" }, "503": { description: "Disabled" } } },
+        post: { summary: "OVR Push — Record State & Refresh Bouts", responses: { "200": { description: "OK" } } },
+      },
+      "/api/waychamp/schedule": {
+        get: { summary: "Full Bout Schedule", responses: { "200": { description: "OK" } } },
+      },
+      "/api/waychamp/match-action": {
+        post: { summary: "HTTP Match Action — Live Score & Events", responses: { "200": { description: "OK" } } },
+      },
+      "/api/waychamp/result": {
+        post: { summary: "Submit Final Match Winner", responses: { "200": { description: "OK" } } },
+      },
+    },
+  };
+}
+
+function buildDocsHtml(baseUrl: string, authRequired: boolean): string {
+  const safeBase = escapeHtml(baseUrl);
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>MY-TKD Waychamp PSS / OVR API Docs</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background:#0f172a; color:#e2e8f0; margin:0; padding:32px 20px; line-height:1.55; }
+    .wrap { max-width:920px; margin:0 auto; }
+    h1 { color:#fff; margin:0 0 8px; }
+    h2 { color:#38bdf8; margin-top:24px; font-size:18px; border-bottom:1px solid #1e293b; padding-bottom:6px; }
+    .badge { display:inline-block; padding:3px 10px; border-radius:999px; font-size:12px; font-weight:700; background:#1e293b; color:#38bdf8; margin-right:6px; }
+    .card { background:#1e293b; border:1px solid #334155; border-radius:12px; padding:16px; margin:12px 0; }
+    .method { display:inline-block; padding:2px 8px; border-radius:6px; font-size:12px; font-weight:800; margin-right:8px; }
+    .get { background:#0284c7; color:#fff; }
+    .post { background:#059669; color:#fff; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size:13px; }
+    a { color:#38bdf8; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <span class="badge">MY-TKD</span>
+    <span class="badge">Waychamp PSS / OVR API v1.1</span>
+    <span class="badge">${authRequired ? "Auth: X-API-Key Required" : "Auth: Open"}</span>
+    <h1>MY-TKD &harr; Waychamp Integration API</h1>
+    <p>Base URL: <code>${safeBase}</code> &bull; OpenAPI Spec: <a href="${safeBase}/api/waychamp/openapi.json">${safeBase}/api/waychamp/openapi.json</a></p>
+    <h2>Official Waychamp PSS Event Listener</h2>
+    <div class="card">
+      <div><span class="method get">GET</span><code>${safeBase}/events-listener/ping</code></div>
+      <div style="margin-top:8px;"><span class="method post">POST</span><code>${safeBase}/events-listener/new-match-configured</code></div>
+      <div style="margin-top:8px;"><span class="method post">POST</span><code>${safeBase}/events-listener/new-match-event</code></div>
+    </div>
+    <h2>OVR, Schedule, Action &amp; Result</h2>
+    <div class="card">
+      <div><span class="method get">GET</span><span class="method post">POST</span><code>${safeBase}/api/waychamp/ovr?mat=A</code></div>
+      <div style="margin-top:8px;"><span class="method get">GET</span><code>${safeBase}/api/waychamp/schedule?mat=A&amp;status=ACTIVE</code></div>
+      <div style="margin-top:8px;"><span class="method post">POST</span><code>${safeBase}/api/waychamp/match-action</code></div>
+      <div style="margin-top:8px;"><span class="method post">POST</span><code>${safeBase}/api/waychamp/result</code></div>
+    </div>
+  </div>
+</body>
+</html>`;
+}
+
+export default async function handler(req: IncomingMessage, res: ServerResponse) {
+  setCorsHeaders(res);
+  const method = (req.method || "GET").toUpperCase();
+  if (method === "OPTIONS") {
+    res.statusCode = 200;
+    return res.end();
+  }
+
+  try {
+    const { pathname, query, originalUrl } = parseRouteAndQuery(req);
+    const body = await readRequestBody(req);
+    const baseUrl = getSafeBaseUrl(req);
+    const authRequired = Boolean(process.env.WAYCHAMP_API_KEY?.trim());
+
+    // Public discovery / docs routes
+    if (pathname === "/api/waychamp/openapi.json" || pathname === "/api/waychamp/spec") {
+      return sendJson(res, 200, buildOpenApiSpec(baseUrl));
+    }
+    if (pathname === "/api/waychamp/docs") {
+      return sendHtml(res, 200, buildDocsHtml(baseUrl, authRequired));
+    }
+
+    const docs = await batchGetSyncDocs([
+      "tkd_waychamp_state",
+      "tkd_rings",
+      "tkd_bout_queue",
+      "tkd_events_v3",
+      "tkd_current_event_v3",
+      "tkd_display_event_name",
+      "tkd_visible_rings_count",
+    ]);
+    const { wc, rings, boutQueue, currentEventId, eventName, eventDate } = loadContextFromDocs(docs);
+
+    // Public health/discovery
+    if (pathname === "/api/waychamp" || pathname === "/api/waychamp/health") {
+      return sendJson(res, 200, {
+        status: "ok",
+        connected: true,
+        system: "MY-TKD",
+        supplier: "Waychamp",
+        enabled: wc.enabled,
+        autoApplyWinner: wc.autoApplyWinner,
+        authRequired,
+        eventName,
+        eventDate,
+        syncedRingCount: rings.length,
+        queueCount: boutQueue.length,
+        endpoints: {
+          eventsListenerBase: `${baseUrl}/events-listener`,
+          eventsListenerPing: `${baseUrl}/events-listener/ping`,
+          eventsListenerNewMatchEvent: `${baseUrl}/events-listener/new-match-event`,
+          eventsListenerNewMatchConfigured: `${baseUrl}/events-listener/new-match-configured`,
+          ovr: `${baseUrl}/api/waychamp/ovr`,
+          schedule: `${baseUrl}/api/waychamp/schedule`,
+          matchAction: `${baseUrl}/api/waychamp/match-action`,
+          result: `${baseUrl}/api/waychamp/result`,
+          docs: `${baseUrl}/api/waychamp/docs`,
+          openApiSpec: `${baseUrl}/api/waychamp/openapi.json`,
+        },
+        timestamp: new Date().toISOString(),
+      });
+    }
+
+    // Internal Admin UI routes (matches server.ts)
+    if (pathname === "/api/waychamp/status" && method === "GET") {
+      return sendJson(res, 200, {
+        status: "ok",
+        enabled: wc.enabled,
+        autoApplyWinner: wc.autoApplyWinner,
+        authRequired,
+        eventName,
+        eventDate,
+        syncedRingCount: rings.length,
+        syncedQueueCount: boutQueue.length,
+        lastSyncedAt: wc.lastSyncedAt || new Date().toISOString(),
+        liveMatStatus: wc.liveMatStatus,
+        incomingLogs: wc.incomingLogs,
+        pendingResults: wc.pendingResults,
+      });
+    }
+
+    if (pathname === "/api/waychamp/toggle" && method === "POST") {
+      if (body?.enabled !== undefined) wc.enabled = Boolean(body.enabled);
+      if (body?.autoApplyWinner !== undefined) wc.autoApplyWinner = Boolean(body.autoApplyWinner);
+      await saveWaychampState(wc);
+      return sendJson(res, 200, {
+        status: "ok",
+        enabled: wc.enabled,
+        autoApplyWinner: wc.autoApplyWinner,
+      });
+    }
+
+    if (pathname === "/api/waychamp/sync-rings" && method === "POST") {
+      const nextName = typeof body?.eventName === "string" ? body.eventName : wc.eventName;
+      const nextDate = typeof body?.eventDate === "string" ? body.eventDate : wc.eventDate;
+      const lastMs = wc.lastSyncedAt ? Date.parse(wc.lastSyncedAt) : 0;
+      const shouldWrite = nextName !== wc.eventName || nextDate !== wc.eventDate || Date.now() - lastMs > 60_000;
+      if (shouldWrite) {
+        wc.eventName = nextName;
+        wc.eventDate = nextDate;
+        wc.lastSyncedAt = new Date().toISOString();
+        await saveWaychampState(wc);
+      }
+      return sendJson(res, 200, {
+        status: "ok",
+        syncedRingCount: rings.length,
+        syncedQueueCount: boutQueue.length,
+        lastSyncedAt: wc.lastSyncedAt || new Date().toISOString(),
+      });
+    }
+
+    if (pathname === "/api/waychamp/clear-logs" && method === "POST") {
+      wc.incomingLogs = [];
+      wc.pendingResults = [];
+      await saveWaychampState(wc);
+      return sendJson(res, 200, { status: "ok" });
+    }
+
+    if (pathname === "/api/waychamp/ack-result" && method === "POST") {
+      const toRemove = new Set<string>();
+      if (body?.id) toRemove.add(String(body.id));
+      if (Array.isArray(body?.ids)) body.ids.forEach((x: any) => toRemove.add(String(x)));
+      wc.pendingResults = wc.pendingResults.filter((r) => !toRemove.has(r.id));
+      await saveWaychampState(wc);
+      return sendJson(res, 200, { status: "ok" });
+    }
+
+    // External Waychamp routes require optional API key check
+    if (!verifyWaychampApiKey(req, res, query)) return;
+
+    // 1. OVR Endpoint: /api/waychamp/ovr, /api/waychamp/ovr/:mat, /api/waychamp/ovr/:mat/*
+    const ovrMatch = pathname.match(/^\/api\/waychamp\/ovr(?:\/([^/]+))?(?:\/.*)?$/);
+    if (ovrMatch) {
+      if (!wc.enabled) {
+        return sendJson(res, 503, {
+          status: "disabled",
+          connected: false,
+          message: "Waychamp OVR integration is currently turned OFF by admin.",
+        });
+      }
+      const pathMat = ovrMatch[1];
+      const explicitMat = hasExplicitMat(pathMat, query, body);
+      const { mat, ringNumber } = extractMat(pathMat, query, body);
+      const parsed = parseWaychampPayload(body, query);
+      applyIncomingUpdateToState(wc, rings, method, originalUrl, query, body, "ovr", mat, ringNumber, parsed, eventName, eventDate);
+      await saveWaychampState(wc);
+      return sendJson(res, 200, formatRingForWaychamp(rings, boutQueue, mat, ringNumber, eventName, eventDate, !explicitMat));
+    }
+
+    // 2. Schedule Endpoint: /api/waychamp/schedule or /api/waychamp/bouts
+    if (pathname === "/api/waychamp/schedule" || pathname === "/api/waychamp/bouts") {
+      if (!wc.enabled) {
+        return sendJson(res, 503, {
+          status: "disabled",
+          connected: false,
+          message: "Waychamp OVR integration is currently turned OFF by admin.",
+        });
+      }
+      const explicitMat = hasExplicitMat(undefined, query, body);
+      const { mat, ringNumber } = extractMat(undefined, query, body);
+      const statusFilter = String(query.status || "ACTIVE").trim().toUpperCase();
+      const nowIso = new Date().toISOString();
+      let bouts: any[] = [];
+      const targetRings = explicitMat ? [ringNumber] : rings.map((r: any) => Number(r.ringNumber)).filter(Boolean);
+
+      if (statusFilter !== "COMPLETED") {
+        for (const rNum of targetRings) {
+          bouts.push(...buildRingBoutsList(rings, boutQueue, rNum, eventName, eventDate).bouts);
+        }
+        if (statusFilter !== "ACTIVE" && statusFilter !== "ALL") {
+          bouts = bouts.filter((b) => b.status === statusFilter);
+        }
+      }
+      if (statusFilter === "COMPLETED" || statusFilter === "ALL") {
+        const history = await fetchMatchHistoryForEvent(currentEventId);
+        for (const h of history) {
+          const hRing = Number(h.ring) || 1;
+          if (explicitMat && hRing !== ringNumber) continue;
+          bouts.push(
+            formatBoutForWaychamp(h, hRing, "COMPLETED", eventName, eventDate, {
+              winner: h.winnerSide || h.winner,
+              winType: h.winType,
+            })
+          );
+        }
+      }
+
+      wc.incomingLogs.unshift({
+        id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        timestamp: nowIso,
+        endpoint: "schedule",
+        method,
+        path: originalUrl,
+        query,
+        mat: explicitMat ? mat : "ALL",
+        body: {},
+        summary: `Schedule GET (${explicitMat ? `Mat ${mat}` : "All Mats"}, ${statusFilter}) → ${bouts.length} bouts`,
+      });
+      await saveWaychampState(wc);
+
+      return sendJson(res, 200, {
+        status: "ok",
+        connected: true,
+        supplier: "Waychamp",
+        system: "MY-TKD",
+        eventName,
+        eventDate,
+        mat: explicitMat ? mat : "ALL",
+        totalBouts: bouts.length,
+        bouts,
+        timestamp: nowIso,
+      });
+    }
+
+    // 3. HTTP Match Action: /api/waychamp/match-action and subpaths
+    if (pathname === "/api/waychamp/match-action" || pathname.startsWith("/api/waychamp/match-action/")) {
+      if (!wc.enabled) {
+        return sendJson(res, 503, {
+          status: "disabled",
+          received: false,
+          message: "Waychamp HTTP Match Action integration is currently turned OFF by admin.",
+        });
+      }
+      const { mat, ringNumber } = extractMat(undefined, query, body);
+      const parsed = parseWaychampPayload(body, query);
+      const { nowIso, resolvedBout } = applyIncomingUpdateToState(
+        wc, rings, method, originalUrl, query, body, "match-action", mat, ringNumber, parsed, eventName, eventDate
+      );
+      await saveWaychampState(wc);
+      return sendJson(res, 200, {
+        status: "ok",
+        received: true,
+        mat,
+        ringNumber,
+        boutNumber: resolvedBout || null,
+        winnerRecorded: Boolean(parsed.winner && resolvedBout),
+        timestamp: nowIso,
+      });
+    }
+
+    // 4. Dedicated Match Result: /api/waychamp/result
+    if (pathname === "/api/waychamp/result") {
+      if (!wc.enabled) {
+        return sendJson(res, 503, {
+          status: "disabled",
+          received: false,
+          message: "Waychamp integration is currently turned OFF by admin.",
+        });
+      }
+      const { mat, ringNumber } = extractMat(undefined, query, body);
+      const parsed = parseWaychampPayload(body, query);
+      if (!parsed.winner) {
+        return sendJson(res, 400, {
+          status: "error",
+          message: "Missing or invalid 'winner'. Expected 'blue' (or 'chung') / 'red' (or 'hong').",
+        });
+      }
+      const { nowIso, resolvedBout } = applyIncomingUpdateToState(
+        wc,
+        rings,
+        method,
+        originalUrl,
+        query,
+        body,
+        "result",
+        mat,
+        ringNumber,
+        { ...parsed, action: parsed.action === "update" ? "MATCH_RESULT" : parsed.action },
+        eventName,
+        eventDate
+      );
+      await saveWaychampState(wc);
+      return sendJson(res, 200, {
+        status: "ok",
+        received: true,
+        mat,
+        ringNumber,
+        boutNumber: resolvedBout || null,
+        winner: parsed.winner,
+        winType: parsed.winType || "PTF",
+        timestamp: nowIso,
+      });
+    }
+
+    // 5. Official Waychamp PSS Event Listener:
+    //    /events-listener, /events-listener/ping, /events-listener/:mat/ping,
+    //    /events-listener/new-match-configured, /events-listener/new-match-event,
+    //    and /ring/:mat/events-listener/...
+    const ringListenerMatch = pathname.match(/^\/ring\/([^/]+)\/events-listener(?:\/(.*))?$/);
+    const baseListenerMatch = pathname.match(/^\/events-listener(?:\/(.*))?$/);
+    if (ringListenerMatch || baseListenerMatch) {
+      let pathMat: string | undefined;
+      let rest = "";
+      if (ringListenerMatch) {
+        pathMat = ringListenerMatch[1];
+        rest = ringListenerMatch[2] || "";
+      } else if (baseListenerMatch) {
+        rest = baseListenerMatch[1] || "";
+        const segs = rest.split("/").filter(Boolean);
+        if (segs.length >= 2 && ["ping", "new-match-configured", "new-match-event"].includes(segs[1])) {
+          pathMat = segs[0];
+          rest = segs.slice(1).join("/");
+        }
+      }
+
+      if (!wc.enabled) {
+        return sendJson(res, 503, {
+          status: "Unavailable",
+          available: false,
+          received: false,
+          message: "Waychamp Event Listener is currently turned OFF by admin.",
+        });
+      }
+
+      // Ping or base path health check
+      if (rest === "" || rest === "ping") {
+        const nowIso = new Date().toISOString();
+        const { mat, ringNumber } = extractMatWithFallback(pathMat, query, body, rings, boutQueue);
+        wc.incomingLogs.unshift({
+          id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          timestamp: nowIso,
+          endpoint: "events-listener",
+          method,
+          path: originalUrl,
+          query,
+          mat,
+          body: clampRawPayload(body),
+          summary: `Events Listener ${rest === "ping" ? "PING" : "CONNECT"} (Mat ${mat} / Ring ${ringNumber}) → Available (200)`,
+        });
+        await saveWaychampState(wc);
+        return sendJson(res, 200, {
+          status: "Available",
+          available: true,
+          service: "MY-TKD Waychamp PSS Event Listener",
+          mat,
+          ringNumber,
+          timestamp: nowIso,
+        });
+      }
+
+      if (rest === "new-match-configured") {
+        const parsed = parseWaychampPayload(body, query);
+        const { mat, ringNumber } = extractMatWithFallback(pathMat, query, body, rings, boutQueue, parsed.boutNumber);
+        const { nowIso, resolvedBout } = applyIncomingUpdateToState(
+          wc,
+          rings,
+          method,
+          originalUrl,
+          query,
+          body,
+          "events-listener",
+          mat,
+          ringNumber,
+          { ...parsed, action: "NEW_MATCH_CONFIGURED", eventType: "NEW_MATCH_CONFIGURED" },
+          eventName,
+          eventDate
+        );
+        await saveWaychampState(wc);
+        return sendJson(res, 200, {
+          status: "ok",
+          received: true,
+          event: "new-match-configured",
+          mat,
+          ringNumber,
+          matchNumber: resolvedBout || null,
+          internalId: parsed.internalId || null,
+          timestamp: nowIso,
+        });
+      }
+
+      // new-match-event or any other event subpath sent by Waychamp
+      const parsed = parseWaychampPayload(body, query);
+      const { mat, ringNumber } = extractMatWithFallback(pathMat, query, body, rings, boutQueue, parsed.boutNumber);
+      const { nowIso, resolvedBout } = applyIncomingUpdateToState(
+        wc,
+        rings,
+        method,
+        originalUrl,
+        query,
+        body,
+        "events-listener",
+        mat,
+        ringNumber,
+        { ...parsed, action: parsed.eventType || parsed.action || rest || "MATCH_EVENT" },
+        eventName,
+        eventDate
+      );
+      await saveWaychampState(wc);
+      return sendJson(res, 200, {
+        status: "ok",
+        received: true,
+        event: rest || "new-match-event",
+        mat,
+        ringNumber,
+        matchNumber: resolvedBout || null,
+        roundNumber: parsed.round ?? null,
+        eventType: parsed.eventType || parsed.action || null,
+        winnerRecorded: Boolean(parsed.winner && resolvedBout),
+        timestamp: nowIso,
+      });
+    }
+
+    // Never return HTML for unknown API/listener paths
+    return sendJson(res, 404, {
+      status: "not_found",
+      path: pathname,
+      message: "Unknown Waychamp API route.",
+    });
+  } catch (err: any) {
+    console.error("[Waychamp Vercel API Error]", err);
+    return sendJson(res, 500, {
+      status: "error",
+      message: err?.message || "Internal Waychamp API error.",
+    });
+  }
+}

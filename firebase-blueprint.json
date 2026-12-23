@@ -138,6 +138,22 @@
         "submittedAt": { "type": "number" }
       },
       "required": ["ringNumber", "eventId", "boutNumber", "side", "poomsaeNo", "judgeNumber", "accuracy", "presentation", "total", "submittedAt"]
+    },
+    "WaychampState": {
+      "title": "WaychampState",
+      "description": "Persisted Waychamp PSS / OVR bridge state stored at sync/tkd_waychamp_state for serverless API access.",
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "autoApplyWinner": { "type": "boolean" },
+        "eventName": { "type": "string" },
+        "eventDate": { "type": "string" },
+        "lastSyncedAt": { "type": "string" },
+        "liveMatStatus": { "type": "object" },
+        "incomingLogs": { "type": "array", "items": { "type": "object" } },
+        "pendingResults": { "type": "array", "items": { "type": "object" } }
+      },
+      "required": ["enabled", "autoApplyWinner"]
     }
   },
   "firestore": {
@@ -180,6 +196,10 @@
     "/poomsae_judge_scores/{scoreId}": {
       "schema": "PoomsaeJudgeScore",
       "description": "Individual Poomsae judge submissions keyed per ring, event, bout, side, form, and judge number."
+    },
+    "/sync/{syncKey}": {
+      "schema": "WaychampState",
+      "description": "Shared real-time state documents including tkd_rings, tkd_bout_queue, tkd_events_v3, and tkd_waychamp_state."
     }
   }
 }
