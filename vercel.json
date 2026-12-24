@@ -11,6 +11,8 @@
     { "source": "/events-listener/(.*)", "destination": "/api/waychamp?__path=/events-listener/$1" },
     { "source": "/ring/:mat/events-listener", "destination": "/api/waychamp?__path=/ring/:mat/events-listener" },
     { "source": "/ring/:mat/events-listener/(.*)", "destination": "/api/waychamp?__path=/ring/:mat/events-listener/$1" },
+    { "source": "/venue-management", "destination": "/api/waychamp?__path=/venue-management" },
+    { "source": "/venue-management/(.*)", "destination": "/api/waychamp?__path=/venue-management/$1" },
     { "source": "/(.*)", "destination": "/index.html" }
   ]
 }

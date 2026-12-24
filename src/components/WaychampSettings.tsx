@@ -22,7 +22,7 @@ import { cn } from '../lib/utils';
 export interface WaychampLogEntry {
   id: string;
   timestamp: string;
-  endpoint: 'ovr' | 'match-action' | 'schedule' | 'result' | 'events-listener';
+  endpoint: 'ovr' | 'match-action' | 'schedule' | 'result' | 'events-listener' | 'poomsae';
   method: string;
   path: string;
   query: Record<string, any>;
@@ -82,6 +82,50 @@ export interface WaychampPendingResult {
   rawPayload?: any;
 }
 
+export interface WaychampPoomsaePendingResult {
+  id: string;
+  receivedAt: string;
+  mode: 'dp' | 'sp';
+  mat: string;
+  ringNumber: number;
+  boutNumber: string;
+  phase?: string;
+  status?: string;
+  category?: string;
+  projectName?: string;
+  // Single Poomsae (DP)
+  athleteName?: string;
+  company?: string;
+  rank?: string;
+  totalGrade?: string;
+  accuracy?: string;
+  expressive?: string;
+  accuracyList?: string;
+  expressiveList?: string;
+  // Pair / Head-to-Head Poomsae (SP)
+  blueName?: string;
+  blueCompany?: string;
+  blueRank?: string;
+  blueTotalGrade?: string;
+  blueAccuracy?: string;
+  blueExpressive?: string;
+  blueAccuracyList?: string;
+  blueExpressiveList?: string;
+  blueProjectName?: string;
+  redName?: string;
+  redCompany?: string;
+  redRank?: string;
+  redTotalGrade?: string;
+  redAccuracy?: string;
+  redExpressive?: string;
+  redAccuracyList?: string;
+  redExpressiveList?: string;
+  redProjectName?: string;
+  winnerColor?: 'BLUE' | 'RED' | '';
+  eventName?: string;
+  eventDate?: string;
+}
+
 export interface WaychampStatusResponse {
   status: string;
   enabled: boolean;
@@ -95,6 +139,7 @@ export interface WaychampStatusResponse {
   liveMatStatus: Record<string, WaychampMatStatus>;
   incomingLogs: WaychampLogEntry[];
   pendingResults?: WaychampPendingResult[];
+  pendingPoomsaeResults?: WaychampPoomsaePendingResult[];
 }
 
 interface WaychampSettingsProps {
@@ -111,6 +156,8 @@ interface WaychampSettingsProps {
   onRefreshStatus: () => Promise<void> | void;
   onApplyPendingResult: (result: WaychampPendingResult) => Promise<void> | void;
   onDismissPendingResult: (id: string) => Promise<void> | void;
+  onApplyPoomsaeResult?: (result: WaychampPoomsaePendingResult) => Promise<void> | void;
+  onDismissPoomsaeResult?: (id: string) => Promise<void> | void;
 }
 
 export const WaychampSettings: React.FC<WaychampSettingsProps> = ({
@@ -127,12 +174,16 @@ export const WaychampSettings: React.FC<WaychampSettingsProps> = ({
   onRefreshStatus,
   onApplyPendingResult,
   onDismissPendingResult,
+  onApplyPoomsaeResult,
+  onDismissPoomsaeResult,
 }) => {
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
   const eventsListenerBaseUrl = `${origin}/events-listener`;
   const eventsListenerPingUrl = `${origin}/events-listener/ping`;
   const eventsListenerMatchEventUrl = `${origin}/events-listener/new-match-event`;
   const eventsListenerMatchConfiguredUrl = `${origin}/events-listener/new-match-configured`;
+  const poomsaeBaseUrl = `${origin}/venue-management`;
+  const poomsaePingUrl = `${poomsaeBaseUrl}/Ping`;
   const ovrUrl = `${origin}/api/waychamp/ovr`;
   const matchActionUrl = `${origin}/api/waychamp/match-action`;
   const scheduleUrl = `${origin}/api/waychamp/schedule`;
@@ -146,6 +197,7 @@ export const WaychampSettings: React.FC<WaychampSettingsProps> = ({
   const [isTestingOvr, setIsTestingOvr] = useState(false);
   const [isTestingPost, setIsTestingPost] = useState(false);
   const [isTestingListener, setIsTestingListener] = useState(false);
+  const [isTestingPoomsae, setIsTestingPoomsae] = useState(false);
   const [isDownloadingSpec, setIsDownloadingSpec] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [testMat, setTestMat] = useState('A');
@@ -201,9 +253,19 @@ export const WaychampSettings: React.FC<WaychampSettingsProps> = ({
       '   Accepted winner values: "blue" | "chung" | "red" | "hong" | "tie"',
       '   Accepted winType/matchFinalDecision: "RSC" | "PTF" | "PTG" | "GDP" | "SUP" | "WDR" | "DSQ" | "PUN"',
       '',
+      '--- C. WAYCHAMP POOMSAE V1.3 (吉金品势系统后台前台通讯协议 V1.3) ---',
+      `Service Base URL: ${poomsaeBaseUrl}`,
+      `9.  GET  ${poomsaePingUrl}   (Returns HTTP 200)`,
+      `10. GET  ${poomsaeBaseUrl}/{ringNumber}/match-dp   (Single Poomsae DP list)`,
+      `11. GET  ${poomsaeBaseUrl}/{ringNumber}/match-sp   (Head-to-Head Poomsae SP list)`,
+      `12. POST ${poomsaeBaseUrl}/{ringNumber}/match-result-dp   (Upload DP scores for review)`,
+      `13. POST ${poomsaeBaseUrl}/{ringNumber}/match-result-sp   (Upload SP scores + WinnerColor for review)`,
+      '',
       'Quick Test Commands:',
       `   curl "${eventsListenerPingUrl}"`,
       `   curl "${ovrUrl}?mat=A"`,
+      `   curl "${poomsaePingUrl}"`,
+      `   curl "${poomsaeBaseUrl}/A/match-dp"`,
     ].join('\n');
   };
 
@@ -319,6 +381,19 @@ export const WaychampSettings: React.FC<WaychampSettingsProps> = ({
     }
   };
 
+  const handleTestPoomsaeDp = async () => {
+    setIsTestingPoomsae(true);
+    try {
+      await fetch(`/venue-management/Ping`);
+      await fetch(`/venue-management/${encodeURIComponent(testMat)}/match-dp`);
+      await onRefreshStatus();
+    } catch {
+      // ignore
+    } finally {
+      setIsTestingPoomsae(false);
+    }
+  };
+
   const handleClearLogs = async () => {
     try {
       await fetch('/api/waychamp/clear-logs', { method: 'POST' });
@@ -331,6 +406,7 @@ export const WaychampSettings: React.FC<WaychampSettingsProps> = ({
   const matEntries: WaychampMatStatus[] = Object.values(statusData?.liveMatStatus || {});
   const logs = statusData?.incomingLogs || [];
   const pendingResults = statusData?.pendingResults || [];
+  const pendingPoomsaeResults = statusData?.pendingPoomsaeResults || [];
 
   return (
     <div className="bg-white rounded-3xl border border-slate-200 shadow-sm p-6 md:p-8 space-y-6">
@@ -486,6 +562,56 @@ export const WaychampSettings: React.FC<WaychampSettingsProps> = ({
           </div>
           <p className="text-[10px] text-indigo-900/80 leading-relaxed">
             Matches the Waychamp PDF JSON fields (<code className="font-mono font-bold">bluePoints</code>, <code className="font-mono font-bold">redPoints</code>, <code className="font-mono font-bold">bluePenalties</code>, <code className="font-mono font-bold">blueRoundWins</code>, <code className="font-mono font-bold">eventType</code>, <code className="font-mono font-bold">matchWinner</code>, <code className="font-mono font-bold">matchFinalDecision</code>). For multiple rings, append <code className="font-mono font-bold">?mat=A</code> or use <code className="font-mono font-bold">/ring/1/events-listener</code>; otherwise MY-TKD auto-matches by <code className="font-mono font-bold">matchNumber</code>.
+          </p>
+        </div>
+
+        {/* Waychamp Poomsae V1.3 Base URL */}
+        <div className="rounded-xl border-2 border-teal-300 bg-teal-50/70 p-3.5 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] font-black uppercase tracking-wider text-teal-900">
+              Waychamp Poomsae V1.3 Setup (Single DP &amp; Head-to-Head SP)
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => handleCopy('poomsae_origin', origin)}
+                className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[10px] font-black uppercase flex items-center gap-1 cursor-pointer"
+              >
+                {copiedKey === 'poomsae_origin' ? <Check size={11} /> : <Copy size={11} />}
+                <span>{copiedKey === 'poomsae_origin' ? 'Copied' : 'Copy 后台地址'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleCopy('poomsae_base', poomsaeBaseUrl)}
+                className="px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-[10px] font-black uppercase flex items-center gap-1 cursor-pointer"
+              >
+                {copiedKey === 'poomsae_base' ? <Check size={11} /> : <Copy size={11} />}
+                <span>{copiedKey === 'poomsae_base' ? 'Copied' : 'Copy /venue-management'}</span>
+              </button>
+            </div>
+          </div>
+          <div className="font-mono text-xs font-bold text-teal-950 bg-white border border-teal-200 rounded-lg px-3 py-2 break-all select-all">
+            {origin}
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2 pt-1 text-[10px] font-mono text-teal-950">
+            <div className="bg-white/80 border border-teal-200/80 rounded-lg px-2 py-1.5 break-all">
+              <span className="font-black text-blue-700">GET</span> /Ping
+            </div>
+            <div className="bg-white/80 border border-teal-200/80 rounded-lg px-2 py-1.5 break-all">
+              <span className="font-black text-blue-700">GET</span> /&#123;ring&#125;/match-dp
+            </div>
+            <div className="bg-white/80 border border-teal-200/80 rounded-lg px-2 py-1.5 break-all">
+              <span className="font-black text-blue-700">GET</span> /&#123;ring&#125;/match-sp
+            </div>
+            <div className="bg-white/80 border border-teal-200/80 rounded-lg px-2 py-1.5 break-all">
+              <span className="font-black text-emerald-700">POST</span> /&#123;ring&#125;/match-result-dp
+            </div>
+            <div className="bg-white/80 border border-teal-200/80 rounded-lg px-2 py-1.5 break-all">
+              <span className="font-black text-emerald-700">POST</span> /&#123;ring&#125;/match-result-sp
+            </div>
+          </div>
+          <p className="text-[10px] text-teal-900/80 leading-relaxed">
+            In Waychamp Poomsae <strong>设置</strong>: set <strong>协议</strong> = <code className="font-mono font-bold">线上系统</code>, <strong>场地号</strong> = Ring number (<code className="font-mono font-bold">1</code>, <code className="font-mono font-bold">2</code>, or <code className="font-mono font-bold">A</code>, <code className="font-mono font-bold">B</code>), and <strong>后台地址</strong> = <code className="font-mono font-bold">{origin}</code> (both <code className="font-mono">/venue-management</code> and double-prefix paths are accepted). Click <strong>测试连接</strong> to verify. Incoming scores queue below for manual review and 1-click confirmation.
           </p>
         </div>
 
@@ -697,6 +823,225 @@ export const WaychampSettings: React.FC<WaychampSettingsProps> = ({
             </div>
           )}
 
+          {/* Incoming Waychamp Poomsae V1.3 Results (Manual 1-click confirmation) */}
+          {pendingPoomsaeResults.length > 0 && (
+            <div className="rounded-2xl border-2 border-teal-300 bg-teal-50/70 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Trophy size={16} className="text-teal-700" />
+                  <span className="text-xs font-black uppercase tracking-wider text-teal-950">
+                    Incoming Waychamp Poomsae Results ({pendingPoomsaeResults.length})
+                  </span>
+                </div>
+                <span className="text-[10px] font-bold text-teal-800">
+                  Review only — judge sheets are not auto-overwritten
+                </span>
+              </div>
+              <div className="space-y-2.5">
+                {pendingPoomsaeResults.map((res) => (
+                  <div
+                    key={res.id}
+                    className="rounded-xl bg-white border border-teal-200 p-3.5 space-y-2.5"
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5 text-xs font-black text-slate-900">
+                        <span
+                          className={cn(
+                            'px-2 py-0.5 rounded uppercase text-white text-[10px]',
+                            res.mode === 'sp' ? 'bg-indigo-600' : 'bg-teal-600'
+                          )}
+                        >
+                          {res.mode === 'sp' ? 'H2H (SP)' : 'SOLO (DP)'}
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-slate-900 text-white text-[10px]">
+                          Mat {res.mat} (Ring {res.ringNumber})
+                        </span>
+                        <span>Bout {res.boutNumber}</span>
+                        {res.phase && (
+                          <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-bold">
+                            {res.phase}
+                          </span>
+                        )}
+                        {res.category && (
+                          <span className="text-[11px] font-semibold text-slate-600">
+                            {res.category}
+                          </span>
+                        )}
+                        {res.projectName && (
+                          <span className="text-[10px] font-mono text-teal-700 bg-teal-50 border border-teal-200 px-1.5 py-0.5 rounded">
+                            {res.projectName}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="text-[10px] font-mono text-slate-400">
+                          {new Date(res.receivedAt).toLocaleTimeString()}
+                        </span>
+                        {res.mode === 'sp' &&
+                          (res.winnerColor === 'BLUE' || res.winnerColor === 'RED') &&
+                          onApplyPoomsaeResult && (
+                            <button
+                              type="button"
+                              onClick={() => onApplyPoomsaeResult(res)}
+                              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-black uppercase tracking-wider cursor-pointer transition-colors"
+                            >
+                              Apply Winner
+                            </button>
+                          )}
+                        {onDismissPoomsaeResult && (
+                          <button
+                            type="button"
+                            onClick={() => onDismissPoomsaeResult(res.id)}
+                            className="p-1.5 rounded-lg bg-slate-100 hover:bg-red-100 text-slate-500 hover:text-red-600 cursor-pointer transition-colors"
+                            title="Dismiss"
+                          >
+                            <XCircle size={16} />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {res.mode === 'dp' ? (
+                      <div className="rounded-lg bg-slate-50 border border-slate-200 p-2.5 space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <span className="text-xs font-black text-slate-900">
+                              {res.athleteName || 'Unknown Athlete'}
+                            </span>
+                            {res.company && (
+                              <span className="ml-2 text-[11px] font-semibold text-slate-500">
+                                {res.company}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono font-bold">
+                            {res.rank && (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900">
+                                Rank #{res.rank}
+                              </span>
+                            )}
+                            <span className="text-teal-800">
+                              Total: {res.totalGrade || '—'}
+                            </span>
+                            <span className="text-slate-600">
+                              Acc: {res.accuracy || '—'}
+                            </span>
+                            <span className="text-slate-600">
+                              Exp: {res.expressive || '—'}
+                            </span>
+                          </div>
+                        </div>
+                        {(res.accuracyList || res.expressiveList) && (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1 text-[10px] font-mono text-slate-600 pt-1 border-t border-slate-200/80">
+                            <div>
+                              <span className="font-bold text-slate-700">Acc 1–7:</span>{' '}
+                              {res.accuracyList || '—'}
+                            </div>
+                            <div>
+                              <span className="font-bold text-slate-700">Exp 1–7:</span>{' '}
+                              {res.expressiveList || '—'}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                        <div
+                          className={cn(
+                            'rounded-lg border p-2.5 space-y-1',
+                            res.winnerColor === 'BLUE'
+                              ? 'bg-blue-50 border-blue-400'
+                              : 'bg-blue-50/40 border-blue-200'
+                          )}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[10px] font-black uppercase text-blue-800">
+                              Blue{res.blueRank ? ` · Rank #${res.blueRank}` : ''}
+                            </span>
+                            {res.winnerColor === 'BLUE' && (
+                              <span className="px-1.5 py-0.5 rounded bg-blue-600 text-white text-[9px] font-black uppercase">
+                                Winner
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-xs font-black text-slate-900 truncate">
+                            {res.blueName || '—'}
+                            {res.blueCompany && (
+                              <span className="ml-1.5 text-[10px] font-semibold text-slate-500">
+                                ({res.blueCompany})
+                              </span>
+                            )}
+                          </div>
+                          {res.blueProjectName && (
+                            <div className="text-[10px] font-mono text-blue-700 truncate">
+                              {res.blueProjectName}
+                            </div>
+                          )}
+                          <div className="flex flex-wrap items-center gap-2 text-[10px] font-mono font-bold text-slate-700">
+                            <span>Total: {res.blueTotalGrade || '—'}</span>
+                            <span>Acc: {res.blueAccuracy || '—'}</span>
+                            <span>Exp: {res.blueExpressive || '—'}</span>
+                          </div>
+                          {(res.blueAccuracyList || res.blueExpressiveList) && (
+                            <div className="text-[10px] font-mono text-slate-600 pt-1 border-t border-blue-200/70 space-y-0.5">
+                              <div>Acc 1–7: {res.blueAccuracyList || '—'}</div>
+                              <div>Exp 1–7: {res.blueExpressiveList || '—'}</div>
+                            </div>
+                          )}
+                        </div>
+
+                        <div
+                          className={cn(
+                            'rounded-lg border p-2.5 space-y-1',
+                            res.winnerColor === 'RED'
+                              ? 'bg-red-50 border-red-400'
+                              : 'bg-red-50/40 border-red-200'
+                          )}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[10px] font-black uppercase text-red-800">
+                              Red{res.redRank ? ` · Rank #${res.redRank}` : ''}
+                            </span>
+                            {res.winnerColor === 'RED' && (
+                              <span className="px-1.5 py-0.5 rounded bg-red-600 text-white text-[9px] font-black uppercase">
+                                Winner
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-xs font-black text-slate-900 truncate">
+                            {res.redName || '—'}
+                            {res.redCompany && (
+                              <span className="ml-1.5 text-[10px] font-semibold text-slate-500">
+                                ({res.redCompany})
+                              </span>
+                            )}
+                          </div>
+                          {res.redProjectName && (
+                            <div className="text-[10px] font-mono text-red-700 truncate">
+                              {res.redProjectName}
+                            </div>
+                          )}
+                          <div className="flex flex-wrap items-center gap-2 text-[10px] font-mono font-bold text-slate-700">
+                            <span>Total: {res.redTotalGrade || '—'}</span>
+                            <span>Acc: {res.redAccuracy || '—'}</span>
+                            <span>Exp: {res.redExpressive || '—'}</span>
+                          </div>
+                          {(res.redAccuracyList || res.redExpressiveList) && (
+                            <div className="text-[10px] font-mono text-slate-600 pt-1 border-t border-red-200/70 space-y-0.5">
+                              <div>Acc 1–7: {res.redAccuracyList || '—'}</div>
+                              <div>Exp 1–7: {res.redExpressiveList || '—'}</div>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Quick Test & Mat Status */}
           <div className="rounded-2xl border border-slate-200 p-4 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -751,6 +1096,14 @@ export const WaychampSettings: React.FC<WaychampSettingsProps> = ({
                 >
                   <Send size={11} />
                   <span>{isTestingPost ? 'Sending...' : 'Test Score (POST)'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleTestPoomsaeDp}
+                  disabled={isTestingPoomsae}
+                  className="px-3 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-[11px] font-black uppercase tracking-wider cursor-pointer transition-colors disabled:opacity-50"
+                >
+                  {isTestingPoomsae ? 'Testing...' : 'Test Poomsae (DP)'}
                 </button>
               </div>
             </div>

@@ -276,6 +276,7 @@ async function startServer() {
     incomingLogs: WaychampLogEntry[];
     liveMatStatus: Record<string, WaychampMatStatus>;
     pendingResults: WaychampPendingResult[];
+    pendingPoomsaeResults: any[];
   } = {
     enabled: false,
     autoApplyWinner: false,
@@ -288,6 +289,7 @@ async function startServer() {
     incomingLogs: [],
     liveMatStatus: {},
     pendingResults: [],
+    pendingPoomsaeResults: [],
   };
 
   function resolveMatAndRing(rawMat: any): { mat: string; ringNumber: number } {
@@ -1060,12 +1062,14 @@ async function startServer() {
       liveMatStatus: waychampState.liveMatStatus,
       incomingLogs: waychampState.incomingLogs,
       pendingResults: waychampState.pendingResults,
+      pendingPoomsaeResults: waychampState.pendingPoomsaeResults,
     });
   });
 
   app.post("/api/waychamp/clear-logs", (_req, res) => {
     waychampState.incomingLogs = [];
     waychampState.pendingResults = [];
+    waychampState.pendingPoomsaeResults = [];
     return res.json({ status: "ok" });
   });
 
@@ -1077,6 +1081,303 @@ async function startServer() {
     waychampState.pendingResults = waychampState.pendingResults.filter((r) => !toRemove.has(r.id));
     return res.json({ status: "ok" });
   });
+
+  app.post("/api/waychamp/ack-poomsae-result", (req, res) => {
+    const { id, ids } = req.body || {};
+    const toRemove = new Set<string>();
+    if (id) toRemove.add(String(id));
+    if (Array.isArray(ids)) ids.forEach((x) => toRemove.add(String(x)));
+    waychampState.pendingPoomsaeResults = waychampState.pendingPoomsaeResults.filter((r) => !toRemove.has(r.id));
+    return res.json({ status: "ok" });
+  });
+
+  // Official Waychamp Poomsae V1.3 Endpoints (/venue-management/* & /api/waychamp/poomsae/*)
+  app.use(["/venue-management", "/api/waychamp/poomsae"], (req, res, next) => {
+    res.header("Access-Control-Allow-Origin", "*");
+    res.header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+    res.header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, X-Requested-With, Accept");
+    if (req.method === "OPTIONS") return res.sendStatus(200);
+    next();
+  });
+
+  const handleWaychampPoomsaePing = (req: express.Request, res: express.Response) => {
+    if (!verifyWaychampApiKey(req, res)) return;
+    if (!waychampState.enabled) {
+      return res.status(503).json({ status: "Unavailable", available: false, message: "Waychamp Poomsae integration is currently turned OFF by admin." });
+    }
+    const nowIso = new Date().toISOString();
+    waychampState.incomingLogs.unshift({
+      id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: nowIso,
+      endpoint: "ovr",
+      method: req.method,
+      path: req.originalUrl,
+      query: req.query as Record<string, any>,
+      mat: "POOMSAE",
+      body: {},
+      summary: "Poomsae V1.3 PING → Available (200)",
+    });
+    if (waychampState.incomingLogs.length > 50) waychampState.incomingLogs.length = 50;
+    return res.json({ status: "Available", available: true, service: "MY-TKD Waychamp Poomsae V1.3", timestamp: nowIso });
+  };
+
+  const collectPoomsaeBoutsForRing = (ringNumber: number) => {
+    const ringObj = waychampState.rings.find((r: any) => Number(r.ringNumber) === ringNumber);
+    const list: any[] = [];
+    const seen = new Set<string>();
+    const push = (b: any) => {
+      if (!b || !b.bout) return;
+      const key = `${ringNumber}_${String(b.bout).trim().toUpperCase()}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      list.push(b);
+    };
+    if (ringObj) {
+      push(ringObj.currentBout);
+      push(ringObj.onDeck);
+      push(ringObj.inTheHole);
+    }
+    for (const qb of waychampState.boutQueue) {
+      if (Number(qb.ring) === ringNumber) push(qb);
+    }
+    return list;
+  };
+
+  const inferPoomsaePhase = (stageStr: string, catStr: string) => {
+    const s = stageStr.trim();
+    if (s) return s;
+    if (/\bSEMI[\s-]*FINAL/i.test(catStr)) return "Semi-Final";
+    if (/\bQUARTER[\s-]*FINAL/i.test(catStr)) return "Quarter-Final";
+    if (/\bFINAL\b/i.test(catStr)) return "Final";
+    return "Preliminary";
+  };
+  const inferPoomsaeGender = (catStr: string) =>
+    /\b(FEMALE|GIRL|GIRLS|WOMAN|WOMEN|LADIES)\b/i.test(catStr) ? "FEMALE" : "MALE";
+
+  app.get(
+    [
+      "/venue-management",
+      "/venue-management/ping",
+      "/venue-management/Ping",
+      "/api/waychamp/poomsae",
+      "/api/waychamp/poomsae/ping",
+      "/api/waychamp/poomsae/Ping",
+      "/api/waychamp/poomsae/venue-management",
+      "/api/waychamp/poomsae/venue-management/ping",
+      "/api/waychamp/poomsae/venue-management/Ping",
+    ],
+    handleWaychampPoomsaePing
+  );
+
+  app.get(
+    [
+      "/venue-management/:ring/match-dp",
+      "/api/waychamp/poomsae/:ring/match-dp",
+      "/api/waychamp/poomsae/venue-management/:ring/match-dp",
+    ],
+    (req, res) => {
+      if (!verifyWaychampApiKey(req, res)) return;
+      if (!waychampState.enabled) return res.status(503).json({ status: "Unavailable", available: false });
+      const { mat, ringNumber } = resolveVenueMatAndRing(req.params.ring);
+      const soloBouts = collectPoomsaeBoutsForRing(ringNumber).filter((b) => {
+        const cat = String(b.category || "");
+        const hasRed = Boolean(String(b.red_name || "").trim());
+        return Boolean(b.is_poomsae_solo) || (!hasRed && /POOMSAE/i.test(cat)) || (!hasRed && !/KYORUGI|SPARRING/i.test(cat));
+      });
+      return res.json(
+        soloBouts.map((b, idx) => {
+          const cat = String(b.category || "").trim();
+          return {
+            Arena: mat,
+            ArenaNumber: String(b.bout || "").trim(),
+            Phase: inferPoomsaePhase(String(b.stage || ""), cat),
+            OrderOfEntry: idx + 1,
+            Status: "Waiting",
+            AthleteId: "",
+            IdCard: "",
+            AthleteName: String(b.blue_name || "").trim(),
+            Gender: inferPoomsaeGender(cat),
+            Company: String(b.blue_club || "").trim(),
+            Nationality: "",
+            LevelOrGroup: cat,
+            ProjectName: String(b.poomsae1 || b.projectName || "").trim(),
+            Rank: "",
+            TotalGrade: "",
+            Accuracy: "",
+            Expressive: "",
+            AccuracyList: "",
+            ExpressiveList: "",
+          };
+        })
+      );
+    }
+  );
+
+  app.get(
+    [
+      "/venue-management/:ring/match-sp",
+      "/api/waychamp/poomsae/:ring/match-sp",
+      "/api/waychamp/poomsae/venue-management/:ring/match-sp",
+    ],
+    (req, res) => {
+      if (!verifyWaychampApiKey(req, res)) return;
+      if (!waychampState.enabled) return res.status(503).json({ status: "Unavailable", available: false });
+      const { mat, ringNumber } = resolveVenueMatAndRing(req.params.ring);
+      const pairBouts = collectPoomsaeBoutsForRing(ringNumber).filter((b) => {
+        const cat = String(b.category || "");
+        return !b.is_poomsae_solo && Boolean(String(b.blue_name || "").trim()) && Boolean(String(b.red_name || "").trim()) && /POOMSAE/i.test(cat);
+      });
+      return res.json(
+        pairBouts.map((b, idx) => {
+          const cat = String(b.category || "").trim();
+          return {
+            Arena: mat,
+            ArenaNumber: String(b.bout || "").trim(),
+            Phase: inferPoomsaePhase(String(b.stage || ""), cat),
+            OrderOfEntry: idx + 1,
+            Status: "Waiting",
+            BlueAthleteId: "",
+            BlueIdCard: "",
+            BlueAthleteName: String(b.blue_name || "").trim(),
+            BlueGender: inferPoomsaeGender(cat),
+            BlueCompany: String(b.blue_club || "").trim(),
+            BlueNationality: "",
+            BlueLevelOrGroup: cat,
+            BlueProjectName: String(b.poomsae1 || b.projectName || "").trim(),
+            BlueTotalGrade: "",
+            BlueRank: "",
+            RedAthleteId: "",
+            RedIdCard: "",
+            RedAthleteName: String(b.red_name || "").trim(),
+            RedGender: inferPoomsaeGender(cat),
+            RedCompany: String(b.red_club || "").trim(),
+            RedNationality: "",
+            RedLevelOrGroup: cat,
+            RedProjectName: String(b.poomsae1 || b.projectName || "").trim(),
+            RedTotalGrade: "",
+            RedRank: "",
+            BlueAccuracy: "",
+            BlueExpressive: "",
+            BlueAccuracyList: "",
+            BlueExpressiveList: "",
+            RedAccuracy: "",
+            RedExpressive: "",
+            RedAccuracyList: "",
+            RedExpressiveList: "",
+            WinnerColor: "",
+          };
+        })
+      );
+    }
+  );
+
+  const handlePoomsaeResultPost = (mode: "dp" | "sp") => (req: express.Request, res: express.Response) => {
+    if (!verifyWaychampApiKey(req, res)) return;
+    if (!waychampState.enabled) return res.status(503).json({ status: "Unavailable", available: false });
+    const { mat, ringNumber } = resolveVenueMatAndRing(req.params.ring);
+    const rawItems = Array.isArray(req.body) ? req.body : (req.body && typeof req.body === "object" && Object.keys(req.body).length > 0 ? [req.body] : []);
+    const boundedItems = rawItems.slice(0, 50);
+    const nowIso = new Date().toISOString();
+    const s = (v: any, max = 120) => (v === undefined || v === null ? "" : String(v).trim().slice(0, max));
+
+    for (const item of boundedItems) {
+      if (!item || typeof item !== "object") continue;
+      const boutNumber = s(item.ArenaNumber || item.matchNumber || item.boutNumber, 40);
+      if (!boutNumber) continue;
+      const winnerRaw = s(item.WinnerColor || item.winnerColor || item.winner, 16).toUpperCase();
+      const entry =
+        mode === "sp"
+          ? {
+              id: `pm_sp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+              receivedAt: nowIso,
+              mode: "sp",
+              mat,
+              ringNumber,
+              boutNumber,
+              phase: s(item.Phase, 40),
+              status: s(item.Status, 40),
+              category: s(item.BlueLevelOrGroup || item.RedLevelOrGroup || item.LevelOrGroup, 140),
+              blueName: s(item.BlueAthleteName, 100),
+              blueCompany: s(item.BlueCompany, 80),
+              blueRank: s(item.BlueRank, 20),
+              blueTotalGrade: s(item.BlueTotalGrade, 20),
+              blueAccuracy: s(item.BlueAccuracy, 20),
+              blueExpressive: s(item.BlueExpressive, 20),
+              blueAccuracyList: s(item.BlueAccuracyList, 100),
+              blueExpressiveList: s(item.BlueExpressiveList, 100),
+              blueProjectName: s(item.BlueProjectName, 80),
+              redName: s(item.RedAthleteName, 100),
+              redCompany: s(item.RedCompany, 80),
+              redRank: s(item.RedRank, 20),
+              redTotalGrade: s(item.RedTotalGrade, 20),
+              redAccuracy: s(item.RedAccuracy, 20),
+              redExpressive: s(item.RedExpressive, 20),
+              redAccuracyList: s(item.RedAccuracyList, 100),
+              redExpressiveList: s(item.RedExpressiveList, 100),
+              redProjectName: s(item.RedProjectName, 80),
+              winnerColor: winnerRaw === "BLUE" || winnerRaw === "RED" ? winnerRaw : "",
+              eventName: waychampState.eventName,
+              eventDate: waychampState.eventDate,
+            }
+          : {
+              id: `pm_dp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+              receivedAt: nowIso,
+              mode: "dp",
+              mat,
+              ringNumber,
+              boutNumber,
+              phase: s(item.Phase, 40),
+              status: s(item.Status, 40),
+              category: s(item.LevelOrGroup, 140),
+              projectName: s(item.ProjectName, 80),
+              athleteName: s(item.AthleteName, 100),
+              company: s(item.Company, 80),
+              rank: s(item.Rank, 20),
+              totalGrade: s(item.TotalGrade, 20),
+              accuracy: s(item.Accuracy, 20),
+              expressive: s(item.Expressive, 20),
+              accuracyList: s(item.AccuracyList, 100),
+              expressiveList: s(item.ExpressiveList, 100),
+              eventName: waychampState.eventName,
+              eventDate: waychampState.eventDate,
+            };
+      waychampState.pendingPoomsaeResults = waychampState.pendingPoomsaeResults.filter(
+        (r) => !(r.mode === entry.mode && r.mat === entry.mat && r.boutNumber === entry.boutNumber)
+      );
+      waychampState.pendingPoomsaeResults.unshift(entry);
+    }
+    if (waychampState.pendingPoomsaeResults.length > 30) waychampState.pendingPoomsaeResults.length = 30;
+    waychampState.incomingLogs.unshift({
+      id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: nowIso,
+      endpoint: "ovr",
+      method: req.method,
+      path: req.originalUrl,
+      query: req.query as Record<string, any>,
+      mat,
+      body: boundedItems,
+      summary: `Poomsae ${mode.toUpperCase()} Results Mat ${mat} (Ring ${ringNumber}) → ${boundedItems.length} item(s)`,
+    });
+    if (waychampState.incomingLogs.length > 50) waychampState.incomingLogs.length = 50;
+    return res.json({ status: "ok", received: true, mode, count: boundedItems.length, mat, ringNumber, timestamp: nowIso });
+  };
+
+  app.post(
+    [
+      "/venue-management/:ring/match-result-dp",
+      "/api/waychamp/poomsae/:ring/match-result-dp",
+      "/api/waychamp/poomsae/venue-management/:ring/match-result-dp",
+    ],
+    handlePoomsaeResultPost("dp")
+  );
+  app.post(
+    [
+      "/venue-management/:ring/match-result-sp",
+      "/api/waychamp/poomsae/:ring/match-result-sp",
+      "/api/waychamp/poomsae/venue-management/:ring/match-result-sp",
+    ],
+    handlePoomsaeResultPost("sp")
+  );
 
   function recordIncomingWaychampUpdate(
     req: express.Request,

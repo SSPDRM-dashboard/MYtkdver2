@@ -6,7 +6,7 @@ import type { IncomingMessage, ServerResponse } from "http";
 interface WaychampLogEntry {
   id: string;
   timestamp: string;
-  endpoint: "ovr" | "match-action" | "schedule" | "result" | "events-listener";
+  endpoint: "ovr" | "match-action" | "schedule" | "result" | "events-listener" | "poomsae";
   method: string;
   path: string;
   query: Record<string, string>;
@@ -66,6 +66,50 @@ interface WaychampPendingResult {
   rawPayload?: any;
 }
 
+interface WaychampPoomsaePendingResult {
+  id: string;
+  receivedAt: string;
+  mode: "dp" | "sp";
+  mat: string;
+  ringNumber: number;
+  boutNumber: string;
+  phase?: string;
+  status?: string;
+  category?: string;
+  projectName?: string;
+  // Single Poomsae (DP)
+  athleteName?: string;
+  company?: string;
+  rank?: string;
+  totalGrade?: string;
+  accuracy?: string;
+  expressive?: string;
+  accuracyList?: string;
+  expressiveList?: string;
+  // Pair / Head-to-Head Poomsae (SP)
+  blueName?: string;
+  blueCompany?: string;
+  blueRank?: string;
+  blueTotalGrade?: string;
+  blueAccuracy?: string;
+  blueExpressive?: string;
+  blueAccuracyList?: string;
+  blueExpressiveList?: string;
+  blueProjectName?: string;
+  redName?: string;
+  redCompany?: string;
+  redRank?: string;
+  redTotalGrade?: string;
+  redAccuracy?: string;
+  redExpressive?: string;
+  redAccuracyList?: string;
+  redExpressiveList?: string;
+  redProjectName?: string;
+  winnerColor?: "BLUE" | "RED" | "";
+  eventName?: string;
+  eventDate?: string;
+}
+
 interface WaychampPersistedState {
   enabled: boolean;
   autoApplyWinner: boolean;
@@ -75,6 +119,7 @@ interface WaychampPersistedState {
   liveMatStatus: Record<string, WaychampMatStatus>;
   incomingLogs: WaychampLogEntry[];
   pendingResults: WaychampPendingResult[];
+  pendingPoomsaeResults: WaychampPoomsaePendingResult[];
 }
 
 interface ParsedWaychampPayload {
@@ -120,6 +165,7 @@ const DEFAULT_WAYCHAMP_STATE: WaychampPersistedState = {
   liveMatStatus: {},
   incomingLogs: [],
   pendingResults: [],
+  pendingPoomsaeResults: [],
 };
 
 const MAX_BODY_BYTES = 256 * 1024;
@@ -257,6 +303,9 @@ async function saveWaychampState(state: WaychampPersistedState): Promise<void> {
     liveMatStatus: state.liveMatStatus && typeof state.liveMatStatus === "object" ? state.liveMatStatus : {},
     incomingLogs: Array.isArray(state.incomingLogs) ? state.incomingLogs.slice(0, MAX_LOGS) : [],
     pendingResults: Array.isArray(state.pendingResults) ? state.pendingResults.slice(0, MAX_PENDING_RESULTS) : [],
+    pendingPoomsaeResults: Array.isArray(state.pendingPoomsaeResults)
+      ? state.pendingPoomsaeResults.slice(0, MAX_PENDING_RESULTS)
+      : [],
   };
   const sep = keyQuery ? "&" : "?";
   const resp = await fetch(`${base}/sync/tkd_waychamp_state${keyQuery}${sep}updateMask.fieldPaths=value`, {
@@ -306,7 +355,7 @@ async function fetchMatchHistoryForEvent(eventId: string | null): Promise<any[]>
 
 function hydrateState(raw: any): WaychampPersistedState {
   if (!raw || typeof raw !== "object") {
-    return { ...DEFAULT_WAYCHAMP_STATE, liveMatStatus: {}, incomingLogs: [], pendingResults: [] };
+    return { ...DEFAULT_WAYCHAMP_STATE, liveMatStatus: {}, incomingLogs: [], pendingResults: [], pendingPoomsaeResults: [] };
   }
   return {
     enabled: Boolean(raw.enabled),
@@ -319,6 +368,9 @@ function hydrateState(raw: any): WaychampPersistedState {
       : {},
     incomingLogs: Array.isArray(raw.incomingLogs) ? raw.incomingLogs.slice(0, MAX_LOGS) : [],
     pendingResults: Array.isArray(raw.pendingResults) ? raw.pendingResults.slice(0, MAX_PENDING_RESULTS) : [],
+    pendingPoomsaeResults: Array.isArray(raw.pendingPoomsaeResults)
+      ? raw.pendingPoomsaeResults.slice(0, MAX_PENDING_RESULTS)
+      : [],
   };
 }
 
@@ -1030,6 +1082,93 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       return sendHtml(res, 200, buildDocsHtml(baseUrl, authRequired));
     }
 
+    // Fast single-doc path for internal Admin UI routes (avoids reading large tkd_rings/tkd_bout_queue on every poll!)
+    if (
+      pathname === "/api/waychamp/status" ||
+      pathname === "/api/waychamp/toggle" ||
+      pathname === "/api/waychamp/sync-rings" ||
+      pathname === "/api/waychamp/clear-logs" ||
+      pathname === "/api/waychamp/ack-result" ||
+      pathname === "/api/waychamp/ack-poomsae-result"
+    ) {
+      const stateDocs = await batchGetSyncDocs(["tkd_waychamp_state"]);
+      const wc = hydrateState(stateDocs.tkd_waychamp_state);
+
+      if (pathname === "/api/waychamp/status" && method === "GET") {
+        return sendJson(res, 200, {
+          status: "ok",
+          enabled: wc.enabled,
+          autoApplyWinner: wc.autoApplyWinner,
+          authRequired,
+          eventName: wc.eventName,
+          eventDate: wc.eventDate,
+          syncedRingCount: Object.keys(wc.liveMatStatus || {}).length,
+          syncedQueueCount: 0,
+          lastSyncedAt: wc.lastSyncedAt || new Date().toISOString(),
+          liveMatStatus: wc.liveMatStatus,
+          incomingLogs: wc.incomingLogs,
+          pendingResults: wc.pendingResults,
+          pendingPoomsaeResults: wc.pendingPoomsaeResults,
+        });
+      }
+
+      if (pathname === "/api/waychamp/toggle" && method === "POST") {
+        if (body?.enabled !== undefined) wc.enabled = Boolean(body.enabled);
+        if (body?.autoApplyWinner !== undefined) wc.autoApplyWinner = Boolean(body.autoApplyWinner);
+        await saveWaychampState(wc);
+        return sendJson(res, 200, {
+          status: "ok",
+          enabled: wc.enabled,
+          autoApplyWinner: wc.autoApplyWinner,
+        });
+      }
+
+      if (pathname === "/api/waychamp/sync-rings" && method === "POST") {
+        const nextName = typeof body?.eventName === "string" ? body.eventName : wc.eventName;
+        const nextDate = typeof body?.eventDate === "string" ? body.eventDate : wc.eventDate;
+        const lastMs = wc.lastSyncedAt ? Date.parse(wc.lastSyncedAt) : 0;
+        const shouldWrite = nextName !== wc.eventName || nextDate !== wc.eventDate || Date.now() - lastMs > 300_000;
+        if (shouldWrite) {
+          wc.eventName = nextName;
+          wc.eventDate = nextDate;
+          wc.lastSyncedAt = new Date().toISOString();
+          await saveWaychampState(wc);
+        }
+        return sendJson(res, 200, {
+          status: "ok",
+          syncedRingCount: Array.isArray(body?.rings) ? body.rings.length : 0,
+          syncedQueueCount: Array.isArray(body?.boutQueue) ? body.boutQueue.length : 0,
+          lastSyncedAt: wc.lastSyncedAt || new Date().toISOString(),
+        });
+      }
+
+      if (pathname === "/api/waychamp/clear-logs" && method === "POST") {
+        wc.incomingLogs = [];
+        wc.pendingResults = [];
+        wc.pendingPoomsaeResults = [];
+        await saveWaychampState(wc);
+        return sendJson(res, 200, { status: "ok" });
+      }
+
+      if (pathname === "/api/waychamp/ack-result" && method === "POST") {
+        const toRemove = new Set<string>();
+        if (body?.id) toRemove.add(String(body.id));
+        if (Array.isArray(body?.ids)) body.ids.forEach((x: any) => toRemove.add(String(x)));
+        wc.pendingResults = wc.pendingResults.filter((r) => !toRemove.has(r.id));
+        await saveWaychampState(wc);
+        return sendJson(res, 200, { status: "ok" });
+      }
+
+      if (pathname === "/api/waychamp/ack-poomsae-result" && method === "POST") {
+        const toRemove = new Set<string>();
+        if (body?.id) toRemove.add(String(body.id));
+        if (Array.isArray(body?.ids)) body.ids.forEach((x: any) => toRemove.add(String(x)));
+        wc.pendingPoomsaeResults = wc.pendingPoomsaeResults.filter((r) => !toRemove.has(r.id));
+        await saveWaychampState(wc);
+        return sendJson(res, 200, { status: "ok" });
+      }
+    }
+
     const docs = await batchGetSyncDocs([
       "tkd_waychamp_state",
       "tkd_rings",
@@ -1069,70 +1208,6 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         },
         timestamp: new Date().toISOString(),
       });
-    }
-
-    // Internal Admin UI routes (matches server.ts)
-    if (pathname === "/api/waychamp/status" && method === "GET") {
-      return sendJson(res, 200, {
-        status: "ok",
-        enabled: wc.enabled,
-        autoApplyWinner: wc.autoApplyWinner,
-        authRequired,
-        eventName,
-        eventDate,
-        syncedRingCount: rings.length,
-        syncedQueueCount: boutQueue.length,
-        lastSyncedAt: wc.lastSyncedAt || new Date().toISOString(),
-        liveMatStatus: wc.liveMatStatus,
-        incomingLogs: wc.incomingLogs,
-        pendingResults: wc.pendingResults,
-      });
-    }
-
-    if (pathname === "/api/waychamp/toggle" && method === "POST") {
-      if (body?.enabled !== undefined) wc.enabled = Boolean(body.enabled);
-      if (body?.autoApplyWinner !== undefined) wc.autoApplyWinner = Boolean(body.autoApplyWinner);
-      await saveWaychampState(wc);
-      return sendJson(res, 200, {
-        status: "ok",
-        enabled: wc.enabled,
-        autoApplyWinner: wc.autoApplyWinner,
-      });
-    }
-
-    if (pathname === "/api/waychamp/sync-rings" && method === "POST") {
-      const nextName = typeof body?.eventName === "string" ? body.eventName : wc.eventName;
-      const nextDate = typeof body?.eventDate === "string" ? body.eventDate : wc.eventDate;
-      const lastMs = wc.lastSyncedAt ? Date.parse(wc.lastSyncedAt) : 0;
-      const shouldWrite = nextName !== wc.eventName || nextDate !== wc.eventDate || Date.now() - lastMs > 60_000;
-      if (shouldWrite) {
-        wc.eventName = nextName;
-        wc.eventDate = nextDate;
-        wc.lastSyncedAt = new Date().toISOString();
-        await saveWaychampState(wc);
-      }
-      return sendJson(res, 200, {
-        status: "ok",
-        syncedRingCount: rings.length,
-        syncedQueueCount: boutQueue.length,
-        lastSyncedAt: wc.lastSyncedAt || new Date().toISOString(),
-      });
-    }
-
-    if (pathname === "/api/waychamp/clear-logs" && method === "POST") {
-      wc.incomingLogs = [];
-      wc.pendingResults = [];
-      await saveWaychampState(wc);
-      return sendJson(res, 200, { status: "ok" });
-    }
-
-    if (pathname === "/api/waychamp/ack-result" && method === "POST") {
-      const toRemove = new Set<string>();
-      if (body?.id) toRemove.add(String(body.id));
-      if (Array.isArray(body?.ids)) body.ids.forEach((x: any) => toRemove.add(String(x)));
-      wc.pendingResults = wc.pendingResults.filter((r) => !toRemove.has(r.id));
-      await saveWaychampState(wc);
-      return sendJson(res, 200, { status: "ok" });
     }
 
     // External Waychamp routes require optional API key check
@@ -1661,6 +1736,309 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       });
     }
 
+    // 6. Official Waychamp Poomsae V1.3 Endpoints:
+    //    Base: /venue-management (also aliased at /api/waychamp/poomsae/venue-management & /api/waychamp/poomsae)
+    //    GET  /Ping
+    //    GET  /{ringNumber}/match-dp
+    //    GET  /{ringNumber}/match-sp
+    //    POST /{ringNumber}/match-result-dp
+    //    POST /{ringNumber}/match-result-sp
+    const poomsaeBaseMatch = pathname.match(/^(?:\/api\/waychamp\/poomsae)?(?:\/venue-management)+(?:\/(.*))?$/i)
+      || pathname.match(/^\/api\/waychamp\/poomsae(?:\/(.*))?$/i);
+    if (poomsaeBaseMatch) {
+      const rest = (poomsaeBaseMatch[1] || "").replace(/^\/+|\/+$/g, "");
+      if (!wc.enabled) {
+        return sendJson(res, 503, {
+          status: "Unavailable",
+          available: false,
+          message: "Waychamp Poomsae integration is currently turned OFF by admin.",
+        });
+      }
+
+      // Ping health check
+      if (rest === "" || rest.toLowerCase() === "ping") {
+        const nowIso = new Date().toISOString();
+        wc.incomingLogs.unshift({
+          id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          timestamp: nowIso,
+          endpoint: "poomsae",
+          method,
+          path: originalUrl,
+          query,
+          mat: "POOMSAE",
+          body: {},
+          summary: "Poomsae V1.3 PING → Available (200)",
+        });
+        await saveWaychampState(wc);
+        return sendJson(res, 200, {
+          status: "Available",
+          available: true,
+          service: "MY-TKD Waychamp Poomsae V1.3",
+          eventName,
+          eventDate,
+          timestamp: nowIso,
+        });
+      }
+
+      const poomsaeActionMatch = rest.match(/^([^/]+)\/(match-dp|match-sp|match-result-dp|match-result-sp)$/i);
+      if (poomsaeActionMatch) {
+        const rawRing = decodeURIComponent(poomsaeActionMatch[1]);
+        const action = poomsaeActionMatch[2].toLowerCase();
+        const { mat, ringNumber } = resolveVenueMatAndRing(rawRing);
+
+        const inferPhase = (stageStr: string, catStr: string) => {
+          const s = stageStr.trim();
+          if (s) return s;
+          if (/\bSEMI[\s-]*FINAL/i.test(catStr)) return "Semi-Final";
+          if (/\bQUARTER[\s-]*FINAL/i.test(catStr)) return "Quarter-Final";
+          if (/\bFINAL\b/i.test(catStr)) return "Final";
+          return "Preliminary";
+        };
+        const inferGender = (catStr: string) =>
+          /\b(FEMALE|GIRL|GIRLS|WOMAN|WOMEN|LADIES)\b/i.test(catStr) ? "FEMALE" : "MALE";
+
+        const collectRingRawBouts = () => {
+          const ringObj = rings.find((r: any) => Number(r.ringNumber) === ringNumber);
+          const list: any[] = [];
+          const seen = new Set<string>();
+          const push = (b: any, statusLabel: string) => {
+            if (!b || !b.bout) return;
+            const key = `${ringNumber}_${String(b.bout).trim().toUpperCase()}`;
+            if (seen.has(key)) return;
+            seen.add(key);
+            list.push({ ...b, _statusLabel: statusLabel });
+          };
+          if (ringObj) {
+            push(ringObj.currentBout, "Waiting");
+            push(ringObj.onDeck, "Waiting");
+            push(ringObj.inTheHole, "Waiting");
+          }
+          for (const qb of boutQueue) {
+            if (Number(qb.ring) === ringNumber) push(qb, "Waiting");
+          }
+          return list;
+        };
+
+        if (action === "match-dp") {
+          const allBouts = collectRingRawBouts();
+          const soloBouts = allBouts.filter((b) => {
+            const cat = String(b.category || "");
+            const hasRed = Boolean(String(b.red_name || "").trim());
+            return Boolean(b.is_poomsae_solo) || (!hasRed && /POOMSAE/i.test(cat)) || (!hasRed && !/KYORUGI|SPARRING/i.test(cat));
+          });
+          const payload = soloBouts.map((b, idx) => {
+            const cat = String(b.category || "").trim();
+            return {
+              Arena: mat,
+              ArenaNumber: String(b.bout || "").trim(),
+              Phase: inferPhase(String(b.stage || ""), cat),
+              OrderOfEntry: idx + 1,
+              Status: String(b._statusLabel || "Waiting"),
+              AthleteId: "",
+              IdCard: "",
+              AthleteName: String(b.blue_name || "").trim(),
+              Gender: inferGender(cat),
+              Company: String(b.blue_club || "").trim(),
+              Nationality: "",
+              LevelOrGroup: cat,
+              ProjectName: String(b.poomsae1 || b.projectName || "").trim(),
+              Rank: "",
+              TotalGrade: "",
+              Accuracy: "",
+              Expressive: "",
+              AccuracyList: "",
+              ExpressiveList: "",
+            };
+          });
+          const nowIso = new Date().toISOString();
+          wc.incomingLogs.unshift({
+            id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            timestamp: nowIso,
+            endpoint: "poomsae",
+            method,
+            path: originalUrl,
+            query,
+            mat,
+            body: {},
+            summary: `Poomsae DP Pull Mat ${mat} (Ring ${ringNumber}) → ${payload.length} solo bouts`,
+          });
+          await saveWaychampState(wc);
+          return sendJson(res, 200, payload);
+        }
+
+        if (action === "match-sp") {
+          const allBouts = collectRingRawBouts();
+          const pairBouts = allBouts.filter((b) => {
+            const cat = String(b.category || "");
+            const hasBlue = Boolean(String(b.blue_name || "").trim());
+            const hasRed = Boolean(String(b.red_name || "").trim());
+            return !b.is_poomsae_solo && hasBlue && hasRed && /POOMSAE/i.test(cat);
+          });
+          const payload = pairBouts.map((b, idx) => {
+            const cat = String(b.category || "").trim();
+            return {
+              Arena: mat,
+              ArenaNumber: String(b.bout || "").trim(),
+              Phase: inferPhase(String(b.stage || ""), cat),
+              OrderOfEntry: idx + 1,
+              Status: String(b._statusLabel || "Waiting"),
+              BlueAthleteId: "",
+              BlueIdCard: "",
+              BlueAthleteName: String(b.blue_name || "").trim(),
+              BlueGender: inferGender(cat),
+              BlueCompany: String(b.blue_club || "").trim(),
+              BlueNationality: "",
+              BlueLevelOrGroup: cat,
+              BlueProjectName: String(b.poomsae1 || b.projectName || "").trim(),
+              BlueTotalGrade: "",
+              BlueRank: "",
+              RedAthleteId: "",
+              RedIdCard: "",
+              RedAthleteName: String(b.red_name || "").trim(),
+              RedGender: inferGender(cat),
+              RedCompany: String(b.red_club || "").trim(),
+              RedNationality: "",
+              RedLevelOrGroup: cat,
+              RedProjectName: String(b.poomsae1 || b.projectName || "").trim(),
+              RedTotalGrade: "",
+              RedRank: "",
+              BlueAccuracy: "",
+              BlueExpressive: "",
+              BlueAccuracyList: "",
+              BlueExpressiveList: "",
+              RedAccuracy: "",
+              RedExpressive: "",
+              RedAccuracyList: "",
+              RedExpressiveList: "",
+              WinnerColor: "",
+            };
+          });
+          const nowIso = new Date().toISOString();
+          wc.incomingLogs.unshift({
+            id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            timestamp: nowIso,
+            endpoint: "poomsae",
+            method,
+            path: originalUrl,
+            query,
+            mat,
+            body: {},
+            summary: `Poomsae SP Pull Mat ${mat} (Ring ${ringNumber}) → ${payload.length} pair bouts`,
+          });
+          await saveWaychampState(wc);
+          return sendJson(res, 200, payload);
+        }
+
+        // POST match-result-dp or match-result-sp (Option A: queue for 1-click admin confirmation)
+        const rawItems = Array.isArray(body) ? body : (body && typeof body === "object" && Object.keys(body).length > 0 ? [body] : []);
+        const boundedItems = rawItems.slice(0, 50);
+        const nowIso = new Date().toISOString();
+        const isSp = action === "match-result-sp";
+        const str = (v: any, max = 120) => (v === undefined || v === null ? "" : String(v).trim().slice(0, max));
+
+        for (const item of boundedItems) {
+          if (!item || typeof item !== "object") continue;
+          const boutNumber = str(item.ArenaNumber || item.matchNumber || item.boutNumber, 40);
+          if (!boutNumber) continue;
+          const winnerRaw = str(item.WinnerColor || item.winnerColor || item.winner, 16).toUpperCase();
+          const winnerColor: "BLUE" | "RED" | "" = winnerRaw === "BLUE" ? "BLUE" : winnerRaw === "RED" ? "RED" : "";
+          const entry: WaychampPoomsaePendingResult = isSp
+            ? {
+                id: `pm_sp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+                receivedAt: nowIso,
+                mode: "sp",
+                mat,
+                ringNumber,
+                boutNumber,
+                phase: str(item.Phase, 40),
+                status: str(item.Status, 40),
+                category: str(item.BlueLevelOrGroup || item.RedLevelOrGroup || item.LevelOrGroup, 140),
+                blueName: str(item.BlueAthleteName, 100),
+                blueCompany: str(item.BlueCompany, 80),
+                blueRank: str(item.BlueRank, 20),
+                blueTotalGrade: str(item.BlueTotalGrade, 20),
+                blueAccuracy: str(item.BlueAccuracy, 20),
+                blueExpressive: str(item.BlueExpressive, 20),
+                blueAccuracyList: str(item.BlueAccuracyList, 100),
+                blueExpressiveList: str(item.BlueExpressiveList, 100),
+                blueProjectName: str(item.BlueProjectName, 80),
+                redName: str(item.RedAthleteName, 100),
+                redCompany: str(item.RedCompany, 80),
+                redRank: str(item.RedRank, 20),
+                redTotalGrade: str(item.RedTotalGrade, 20),
+                redAccuracy: str(item.RedAccuracy, 20),
+                redExpressive: str(item.RedExpressive, 20),
+                redAccuracyList: str(item.RedAccuracyList, 100),
+                redExpressiveList: str(item.RedExpressiveList, 100),
+                redProjectName: str(item.RedProjectName, 80),
+                winnerColor,
+                eventName,
+                eventDate,
+              }
+            : {
+                id: `pm_dp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+                receivedAt: nowIso,
+                mode: "dp",
+                mat,
+                ringNumber,
+                boutNumber,
+                phase: str(item.Phase, 40),
+                status: str(item.Status, 40),
+                category: str(item.LevelOrGroup, 140),
+                projectName: str(item.ProjectName, 80),
+                athleteName: str(item.AthleteName, 100),
+                company: str(item.Company, 80),
+                rank: str(item.Rank, 20),
+                totalGrade: str(item.TotalGrade, 20),
+                accuracy: str(item.Accuracy, 20),
+                expressive: str(item.Expressive, 20),
+                accuracyList: str(item.AccuracyList, 100),
+                expressiveList: str(item.ExpressiveList, 100),
+                eventName,
+                eventDate,
+              };
+          // Replace duplicate entry for same mode/mat/boutNumber
+          wc.pendingPoomsaeResults = wc.pendingPoomsaeResults.filter(
+            (r) => !(r.mode === entry.mode && r.mat === entry.mat && r.boutNumber === entry.boutNumber)
+          );
+          wc.pendingPoomsaeResults.unshift(entry);
+        }
+        if (wc.pendingPoomsaeResults.length > MAX_PENDING_RESULTS) {
+          wc.pendingPoomsaeResults.length = MAX_PENDING_RESULTS;
+        }
+        wc.incomingLogs.unshift({
+          id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          timestamp: nowIso,
+          endpoint: "poomsae",
+          method,
+          path: originalUrl,
+          query,
+          mat,
+          body: clampRawPayload(boundedItems),
+          summary: `Poomsae ${isSp ? "SP" : "DP"} Results Mat ${mat} (Ring ${ringNumber}) → ${boundedItems.length} item(s)`,
+        });
+        wc.liveMatStatus[mat] = {
+          ...(wc.liveMatStatus[mat] || {}),
+          mat,
+          ringNumber,
+          connected: true,
+          lastSeenAt: nowIso,
+          lastAction: `Poomsae ${isSp ? "SP" : "DP"} Result (${boundedItems.length})`,
+          winner: wc.liveMatStatus[mat]?.winner ?? null,
+        };
+        await saveWaychampState(wc);
+        return sendJson(res, 200, {
+          status: "ok",
+          received: true,
+          mode: isSp ? "sp" : "dp",
+          count: boundedItems.length,
+          mat,
+          ringNumber,
+          timestamp: nowIso,
+        });
+      }
+    }
+
     // Never return HTML for unknown API/listener paths
     return sendJson(res, 404, {
       status: "not_found",
@@ -1668,10 +2046,14 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       message: "Unknown Waychamp API route.",
     });
   } catch (err: any) {
+    const msg = String(err?.message || "");
+    const isQuota = msg.includes("(429)") || msg.toLowerCase().includes("quota") || msg.toLowerCase().includes("resource_exhausted");
     console.error("[Waychamp Vercel API Error]", err);
-    return sendJson(res, 500, {
-      status: "error",
-      message: err?.message || "Internal Waychamp API error.",
+    return sendJson(res, isQuota ? 429 : 500, {
+      status: isQuota ? "quota_exceeded" : "error",
+      message: isQuota
+        ? "Firestore daily quota limit exceeded. It resets at midnight Pacific."
+        : (msg || "Internal Waychamp API error."),
     });
   }
 }

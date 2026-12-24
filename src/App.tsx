@@ -55,7 +55,7 @@ import { QRCodeSVG } from 'qrcode.react';
 import { MatchData, RingStatus, EventData, BoutMapping, MatchHistoryItem, AdminBoutOverride, RingWinnerBroadcast, RingTimerState, RingPoomsaeSelection, PoomsaeJudgeScore, RingPoomsaeScoringTarget, PoomsaeSideScoreSummary, PoomsaeJudgeBreakdownItem, PoomsaeJudgePresence } from './types';
 import { PoomsaeScreenView } from './components/PoomsaeScreenView';
 import { JudgeScoringView } from './components/JudgeScoringView';
-import { WaychampSettings, WaychampStatusResponse, WaychampPendingResult } from './components/WaychampSettings';
+import { WaychampSettings, WaychampStatusResponse, WaychampPendingResult, WaychampPoomsaePendingResult } from './components/WaychampSettings';
 import { buildPoomsaeJudgeScoreDocId, calculatePoomsaePanelScore, clampAccuracy, clampPresentation, formatPoomsaeScore, round2 } from './lib/poomsaeScoring';
 import { speakTaekwondoCommand, stopTaekwondoVoice, TaekwondoVoicePhase } from './lib/taekwondoVoice';
 import { TASheet } from './components/TASheet';
@@ -1490,8 +1490,13 @@ export default function App() {
 
   useEffect(() => {
     if (isFirestoreQuotaExceeded) return;
-    const q = query(collection(db, 'bout_transfers'), orderBy('timestamp', 'desc'));
+    const q = query(collection(db, 'bout_transfers'), orderBy('timestamp', 'desc'), limit(25));
     let unsubscribe = () => {};
+
+    const handleGlobalQuota = () => {
+      unsubscribe();
+    };
+    window.addEventListener('firestore-quota-exceeded', handleGlobalQuota);
 
     try {
       unsubscribe = onSnapshot(q, (snapshot) => {
@@ -1501,16 +1506,26 @@ export default function App() {
         } as BoutTransferBroadcast));
         setBoutTransfers(list);
       }, (error) => {
-        if (error.code !== 'permission-denied') {
+        if (error.code === 'resource-exhausted' || error.message?.toLowerCase().includes('quota')) {
+          handleGlobalQuotaTrigger();
+          unsubscribe();
+        } else if (error.code !== 'permission-denied') {
           console.error("Firestore Bout Transfers Error:", error);
         }
       });
-    } catch (e) {
-      console.error("Error setting up bout transfers listener:", e);
+    } catch (e: any) {
+      if (e?.code === 'resource-exhausted' || e?.message?.toLowerCase().includes('quota')) {
+        handleGlobalQuotaTrigger();
+      } else {
+        console.error("Error setting up bout transfers listener:", e);
+      }
     }
 
-    return () => unsubscribe();
-  }, []);
+    return () => {
+      unsubscribe();
+      window.removeEventListener('firestore-quota-exceeded', handleGlobalQuota);
+    };
+  }, [isFirestoreQuotaExceeded]);
 
   const handleSendTransferBroadcast = async () => {
     if (!transferFromRing || !transferToRing || !transferBoutNumber) return;
@@ -5104,8 +5119,13 @@ export default function App() {
   };
 
   const fetchWaychampStatus = async () => {
+    if (isFirestoreQuotaExceeded) return;
     try {
       const res = await fetch('/api/waychamp/status');
+      if (res.status === 429) {
+        handleGlobalQuotaTrigger();
+        return;
+      }
       if (!res.ok) return;
       const json: WaychampStatusResponse = await res.json();
       setWaychampStatusData(json);
@@ -5231,6 +5251,40 @@ export default function App() {
     await fetchWaychampStatus();
   };
 
+  const ackWaychampPoomsaeResultIds = async (ids: string[]) => {
+    if (ids.length === 0) return;
+    try {
+      await fetch('/api/waychamp/ack-poomsae-result', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids }),
+      });
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleApplyWaychampPoomsaeResult = async (pending: WaychampPoomsaePendingResult) => {
+    if (pending.mode !== 'sp' || (pending.winnerColor !== 'BLUE' && pending.winnerColor !== 'RED')) return;
+    const targetRing = rings.find(
+      r => !r.isDeleted && Number(r.ringNumber) === Number(pending.ringNumber) && r.currentBout && isBoutMatch(r.currentBout.bout, pending.boutNumber)
+    );
+    const boutNumToApply = targetRing?.currentBout?.bout ?? pending.boutNumber;
+    await executeWinnerSelect(
+      pending.ringNumber,
+      boutNumToApply,
+      pending.winnerColor === 'RED' ? 'Red' : 'Blue',
+      'PTF'
+    );
+    await ackWaychampPoomsaeResultIds([pending.id]);
+    await fetchWaychampStatus();
+  };
+
+  const handleDismissWaychampPoomsaeResult = async (id: string) => {
+    await ackWaychampPoomsaeResultIds([id]);
+    await fetchWaychampStatus();
+  };
+
   // Hydrate Waychamp enabled/auto-apply settings from server (Firestore on Vercel) on mount for admins
   useEffect(() => {
     if (user?.role !== 'admin') return;
@@ -5258,22 +5312,26 @@ export default function App() {
 
   // Keep server Waychamp OVR/Schedule updated across all tabs whenever rings/queue/history change
   useEffect(() => {
-    if (user?.role !== 'admin' || !waychampEnabled) return;
+    if (user?.role !== 'admin' || !waychampEnabled || isFirestoreQuotaExceeded) return;
     const t = setTimeout(() => {
       syncWaychampRingsToServer();
-    }, 250);
+    }, 2000);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user?.role, waychampEnabled, rings, boutQueue, matchHistory, currentEventId, visibleRingsCount, displayEventName]);
+  }, [user?.role, waychampEnabled, isFirestoreQuotaExceeded, rings, boutQueue, matchHistory, currentEventId, visibleRingsCount, displayEventName]);
 
-  // Poll incoming Waychamp traffic every 3 seconds while ON (works even outside Settings tab)
+  // Poll incoming Waychamp traffic every 10s while ON & tab is visible (avoids rings feedback loop & quota drain)
   useEffect(() => {
-    if (user?.role !== 'admin' || !waychampEnabled) return;
-    fetchWaychampStatus();
-    const timer = setInterval(fetchWaychampStatus, 3000);
+    if (user?.role !== 'admin' || !waychampEnabled || isFirestoreQuotaExceeded) return;
+    const pollIfVisible = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      fetchWaychampStatus();
+    };
+    pollIfVisible();
+    const timer = setInterval(pollIfVisible, 10000);
     return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user?.role, waychampEnabled, waychampAutoApply, rings]);
+  }, [user?.role, waychampEnabled, waychampAutoApply, isFirestoreQuotaExceeded]);
 
   const suspendActiveBout = (ringNumber: number) => {
     const ring = rings.find(r => r.ringNumber === ringNumber);
@@ -7828,6 +7886,8 @@ export default function App() {
                 onRefreshStatus={fetchWaychampStatus}
                 onApplyPendingResult={handleApplyWaychampPendingResult}
                 onDismissPendingResult={handleDismissWaychampPendingResult}
+                onApplyPoomsaeResult={handleApplyWaychampPoomsaeResult}
+                onDismissPoomsaeResult={handleDismissWaychampPoomsaeResult}
               />
               <div className="bg-white p-8 rounded-2xl border border-slate-200 shadow-sm space-y-6">
                 <h3 className="text-xl font-bold flex items-center gap-2">
