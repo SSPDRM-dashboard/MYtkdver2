@@ -591,7 +591,7 @@ export const WaychampSettings: React.FC<WaychampSettingsProps> = ({
             </div>
           </div>
           <div className="font-mono text-xs font-bold text-teal-950 bg-white border border-teal-200 rounded-lg px-3 py-2 break-all select-all">
-            {origin}
+            {poomsaeBaseUrl}
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2 pt-1 text-[10px] font-mono text-teal-950">
             <div className="bg-white/80 border border-teal-200/80 rounded-lg px-2 py-1.5 break-all">
@@ -611,7 +611,7 @@ export const WaychampSettings: React.FC<WaychampSettingsProps> = ({
             </div>
           </div>
           <p className="text-[10px] text-teal-900/80 leading-relaxed">
-            In Waychamp Poomsae <strong>设置</strong>: set <strong>协议</strong> = <code className="font-mono font-bold">线上系统</code>, <strong>场地号</strong> = Ring number (<code className="font-mono font-bold">1</code>, <code className="font-mono font-bold">2</code>, or <code className="font-mono font-bold">A</code>, <code className="font-mono font-bold">B</code>), and <strong>后台地址</strong> = <code className="font-mono font-bold">{origin}</code> (both <code className="font-mono">/venue-management</code> and double-prefix paths are accepted). Click <strong>测试连接</strong> to verify. Incoming scores queue below for manual review and 1-click confirmation.
+            In Waychamp Poomsae <strong>设置</strong>: set <strong>协议</strong> = <code className="font-mono font-bold">线上系统</code>, <strong>场地号</strong> = Ring number (<code className="font-mono font-bold">1</code>, <code className="font-mono font-bold">2</code>, or <code className="font-mono font-bold">A</code>, <code className="font-mono font-bold">B</code>), and <strong>后台地址</strong> = <code className="font-mono font-bold">{poomsaeBaseUrl}</code>. Click <strong>测试连接</strong> to verify. Incoming scores queue below for manual review and 1-click confirmation.
           </p>
         </div>
 

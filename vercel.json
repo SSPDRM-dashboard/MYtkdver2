@@ -13,6 +13,12 @@
     { "source": "/ring/:mat/events-listener/(.*)", "destination": "/api/waychamp?__path=/ring/:mat/events-listener/$1" },
     { "source": "/venue-management", "destination": "/api/waychamp?__path=/venue-management" },
     { "source": "/venue-management/(.*)", "destination": "/api/waychamp?__path=/venue-management/$1" },
+    { "source": "/Ping", "destination": "/api/waychamp?__path=/venue-management/Ping" },
+    { "source": "/ping", "destination": "/api/waychamp?__path=/venue-management/ping" },
+    { "source": "/:ring/match-dp", "destination": "/api/waychamp?__path=/venue-management/:ring/match-dp" },
+    { "source": "/:ring/match-sp", "destination": "/api/waychamp?__path=/venue-management/:ring/match-sp" },
+    { "source": "/:ring/match-result-dp", "destination": "/api/waychamp?__path=/venue-management/:ring/match-result-dp" },
+    { "source": "/:ring/match-result-sp", "destination": "/api/waychamp?__path=/venue-management/:ring/match-result-sp" },
     { "source": "/(.*)", "destination": "/index.html" }
   ]
 }
