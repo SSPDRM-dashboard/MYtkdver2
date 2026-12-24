@@ -43,6 +43,12 @@ interface WaychampMatStatus {
   redPunchLevel?: number;
   winner?: "blue" | "red" | "tie" | null;
   winType?: string;
+  roundScores?: Record<string, {
+    blue?: number;
+    red?: number;
+    winner?: "Blue" | "Red" | "";
+    ended?: boolean;
+  }>;
   rawPayload?: any;
 }
 
@@ -874,6 +880,74 @@ function applyIncomingUpdateToState(
   const resolvedBout =
     parsed.boutNumber ?? prev?.boutNumber ?? (ringObj?.currentBout?.bout ? String(ringObj.currentBout.bout) : undefined);
 
+  const sameBoutAsPrev = Boolean(prev?.boutNumber && resolvedBout && String(prev.boutNumber).trim().toUpperCase() === String(resolvedBout).trim().toUpperCase());
+  const roundScores: Record<string, { blue?: number; red?: number; winner?: "Blue" | "Red" | ""; ended?: boolean }> =
+    sameBoutAsPrev && prev?.roundScores ? JSON.parse(JSON.stringify(prev.roundScores)) : {};
+
+  const roundNumRaw = Number(parsed.round ?? body?.roundNumber ?? body?.RoundNumber);
+  const eventTypeUpper = String(parsed.eventType || body?.eventType || body?.EventType || "").trim().toUpperCase();
+  const explicitRoundWinRaw = String(body?.RoundWin ?? body?.roundWin ?? body?.roundWinner ?? "").trim().toUpperCase();
+  const explicitRoundWinner: "Blue" | "Red" | "" =
+    explicitRoundWinRaw.includes("BLUE") || explicitRoundWinRaw.includes("CHUNG")
+      ? "Blue"
+      : explicitRoundWinRaw.includes("RED") || explicitRoundWinRaw.includes("HONG")
+        ? "Red"
+        : "";
+
+  const prevBlueRw = sameBoutAsPrev ? Number(prev?.blueRoundsWon ?? 0) : 0;
+  const prevRedRw = sameBoutAsPrev ? Number(prev?.redRoundsWon ?? 0) : 0;
+  const nextBlueRw = parsed.blueRoundsWon !== undefined ? Number(parsed.blueRoundsWon) : prevBlueRw;
+  const nextRedRw = parsed.redRoundsWon !== undefined ? Number(parsed.redRoundsWon) : prevRedRw;
+  const rwDeltaWinner: "Blue" | "Red" | "" =
+    nextBlueRw > prevBlueRw ? "Blue" : nextRedRw > prevRedRw ? "Red" : "";
+
+  if (Number.isFinite(roundNumRaw) && roundNumRaw >= 1 && roundNumRaw <= 3 && method !== "GET") {
+    const rKey = String(Math.floor(roundNumRaw));
+    const cur = roundScores[rKey] || {};
+    const isEndEvent =
+      eventTypeUpper === "END_ROUND" ||
+      eventTypeUpper === "ROUND_END" ||
+      eventTypeUpper === "ROUND_FINISHED" ||
+      eventTypeUpper === "MATCH_FINISHED" ||
+      eventTypeUpper === "MATCH_END";
+    const isResetEvent = eventTypeUpper === "NEXT_ROUND" || eventTypeUpper === "START_ROUND";
+
+    if (parsed.blueScore !== undefined && (!cur.ended || !isResetEvent || parsed.blueScore > 0)) {
+      cur.blue = parsed.blueScore;
+    }
+    if (parsed.redScore !== undefined && (!cur.ended || !isResetEvent || parsed.redScore > 0)) {
+      cur.red = parsed.redScore;
+    }
+    if (isEndEvent) {
+      cur.ended = true;
+    }
+    if (explicitRoundWinner) {
+      cur.winner = explicitRoundWinner;
+    } else if (rwDeltaWinner && !isResetEvent) {
+      cur.winner = rwDeltaWinner;
+    } else if (isEndEvent && !cur.winner && cur.blue !== undefined && cur.red !== undefined) {
+      if (cur.blue > cur.red) cur.winner = "Blue";
+      else if (cur.red > cur.blue) cur.winner = "Red";
+    }
+    roundScores[rKey] = cur;
+
+    // If roundWins increased on NEXT_ROUND/START_ROUND, credit the previous round
+    if (isResetEvent && rwDeltaWinner && roundNumRaw >= 2) {
+      const prevRKey = String(Math.floor(roundNumRaw) - 1);
+      roundScores[prevRKey] = { ...(roundScores[prevRKey] || {}), ended: true, winner: rwDeltaWinner };
+    }
+    // Also backfill previous round winner from score if missing when moving to next round
+    if (roundNumRaw >= 2) {
+      const prevRKey = String(Math.floor(roundNumRaw) - 1);
+      const prevRec = roundScores[prevRKey];
+      if (prevRec && !prevRec.winner && prevRec.blue !== undefined && prevRec.red !== undefined && prevRec.blue !== prevRec.red) {
+        prevRec.winner = prevRec.blue > prevRec.red ? "Blue" : "Red";
+        prevRec.ended = true;
+        roundScores[prevRKey] = prevRec;
+      }
+    }
+  }
+
   state.liveMatStatus[mat] = {
     mat,
     ringNumber,
@@ -905,6 +979,7 @@ function applyIncomingUpdateToState(
     redPunchLevel: parsed.redPunchLevel ?? prev?.redPunchLevel,
     winner: parsed.winner ?? (method !== "GET" ? null : prev?.winner) ?? null,
     winType: parsed.winType ?? prev?.winType,
+    roundScores,
     rawPayload: clampRawPayload(method === "GET" ? query : body),
   };
 
@@ -1095,6 +1170,77 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       const wc = hydrateState(stateDocs.tkd_waychamp_state);
 
       if (pathname === "/api/waychamp/status" && method === "GET") {
+        // Backfill missing per-round scores/winners from recent incomingLogs (recovers rounds completed between polls)
+        const enrichedLiveMatStatus: Record<string, WaychampMatStatus> = {};
+        for (const [mKey, stat] of Object.entries(wc.liveMatStatus || {})) {
+          const copy: WaychampMatStatus = {
+            ...stat,
+            roundScores: stat.roundScores ? JSON.parse(JSON.stringify(stat.roundScores)) : {},
+          };
+          const boutKey = String(stat.boutNumber || "").trim().toUpperCase();
+          if (boutKey && Array.isArray(wc.incomingLogs)) {
+            const logsOldestFirst = [...wc.incomingLogs]
+              .filter(
+                (l) =>
+                  l.mat === mKey &&
+                  l.method === "POST" &&
+                  l.body &&
+                  String(l.body.matchNumber ?? l.body.boutNumber ?? "").trim().toUpperCase() === boutKey
+              )
+              .reverse();
+            let prevBRw = 0;
+            let prevRRw = 0;
+            for (const entry of logsOldestFirst) {
+              const b = entry.body;
+              const rNum = Number(b.roundNumber ?? b.RoundNumber ?? b.round);
+              if (!Number.isFinite(rNum) || rNum < 1 || rNum > 3) continue;
+              const rKey = String(Math.floor(rNum));
+              const ev = String(b.eventType ?? b.EventType ?? "").trim().toUpperCase();
+              const isEnd =
+                ev === "END_ROUND" || ev === "ROUND_END" || ev === "ROUND_FINISHED" || ev === "MATCH_FINISHED" || ev === "MATCH_END";
+              const isReset = ev === "NEXT_ROUND" || ev === "START_ROUND";
+              const bp = b.bluePoints !== undefined ? Number(b.bluePoints) : b.blueScore !== undefined ? Number(b.blueScore) : undefined;
+              const rp = b.redPoints !== undefined ? Number(b.redPoints) : b.redScore !== undefined ? Number(b.redScore) : undefined;
+              const brw = b.blueRoundWins !== undefined ? Number(b.blueRoundWins) : prevBRw;
+              const rrw = b.redRoundWins !== undefined ? Number(b.redRoundWins) : prevRRw;
+              const rwRaw = String(b.RoundWin ?? b.roundWin ?? b.roundWinner ?? "").trim().toUpperCase();
+              const explicitW: "Blue" | "Red" | "" =
+                rwRaw.includes("BLUE") || rwRaw.includes("CHUNG") ? "Blue" : rwRaw.includes("RED") || rwRaw.includes("HONG") ? "Red" : "";
+              const deltaW: "Blue" | "Red" | "" = brw > prevBRw ? "Blue" : rrw > prevRRw ? "Red" : "";
+              prevBRw = brw;
+              prevRRw = rrw;
+
+              const cur = copy.roundScores![rKey] || {};
+              if (bp !== undefined && Number.isFinite(bp) && (!cur.ended || !isReset || bp > 0)) {
+                cur.blue = bp;
+              }
+              if (rp !== undefined && Number.isFinite(rp) && (!cur.ended || !isReset || rp > 0)) {
+                cur.red = rp;
+              }
+              if (isEnd) cur.ended = true;
+              if (explicitW) cur.winner = explicitW;
+              else if (deltaW && !isReset) cur.winner = deltaW;
+              else if (isEnd && !cur.winner && cur.blue !== undefined && cur.red !== undefined && cur.blue !== cur.red) {
+                cur.winner = cur.blue > cur.red ? "Blue" : "Red";
+              }
+              copy.roundScores![rKey] = cur;
+              if (isReset && deltaW && rNum >= 2) {
+                const pKey = String(Math.floor(rNum) - 1);
+                copy.roundScores![pKey] = { ...(copy.roundScores![pKey] || {}), ended: true, winner: deltaW };
+              }
+              if (rNum >= 2) {
+                const pKey = String(Math.floor(rNum) - 1);
+                const pRec = copy.roundScores![pKey];
+                if (pRec && !pRec.winner && pRec.blue !== undefined && pRec.red !== undefined && pRec.blue !== pRec.red) {
+                  pRec.winner = pRec.blue > pRec.red ? "Blue" : "Red";
+                  pRec.ended = true;
+                  copy.roundScores![pKey] = pRec;
+                }
+              }
+            }
+          }
+          enrichedLiveMatStatus[mKey] = copy;
+        }
         return sendJson(res, 200, {
           status: "ok",
           enabled: wc.enabled,
@@ -1102,10 +1248,10 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
           authRequired,
           eventName: wc.eventName,
           eventDate: wc.eventDate,
-          syncedRingCount: Object.keys(wc.liveMatStatus || {}).length,
+          syncedRingCount: Object.keys(enrichedLiveMatStatus).length,
           syncedQueueCount: 0,
           lastSyncedAt: wc.lastSyncedAt || new Date().toISOString(),
-          liveMatStatus: wc.liveMatStatus,
+          liveMatStatus: enrichedLiveMatStatus,
           incomingLogs: wc.incomingLogs,
           pendingResults: wc.pendingResults,
           pendingPoomsaeResults: wc.pendingPoomsaeResults,

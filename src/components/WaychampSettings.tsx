@@ -59,6 +59,12 @@ export interface WaychampMatStatus {
   redPunchLevel?: number;
   winner?: 'blue' | 'red' | 'tie' | null;
   winType?: string;
+  roundScores?: Record<string, {
+    blue?: number;
+    red?: number;
+    winner?: 'Blue' | 'Red' | '';
+    ended?: boolean;
+  }>;
   rawPayload?: any;
 }
 

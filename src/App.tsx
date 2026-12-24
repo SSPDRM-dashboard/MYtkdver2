@@ -48,7 +48,8 @@ import {
   Square,
   Copy,
   Users2,
-  Volume2
+  Volume2,
+  Link2
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { QRCodeSVG } from 'qrcode.react';
@@ -1849,6 +1850,13 @@ export default function App() {
   const [waychampStatusData, setWaychampStatusData] = useState<WaychampStatusResponse | null>(null);
   const processedWaychampResultIdsRef = useRef<Set<string>>(new Set());
   const lastWaychampScoreSyncRef = useRef<Record<string, string>>({});
+  const lastWaychampSyncPayloadRef = useRef<string>('');
+  const ringsRef = useRef<RingStatus[]>(rings);
+  const waychampAutoApplyRef = useRef<boolean>(waychampAutoApply);
+  const handlePointsUpdateAppRef = useRef<(ringNumber: number, boutNumber: string | number, newPoints: any) => Promise<void>>(async () => {});
+  const executeWinnerSelectRef = useRef<(ringNumber: number, boutNumber: string | number, winner: string, winType?: string) => Promise<void>>(async () => {});
+  ringsRef.current = rings;
+  waychampAutoApplyRef.current = waychampAutoApply;
 
   const handleSaveTeamLogo = (key: string, url: string) => {
     setTeamLogos(prev => ({
@@ -4989,7 +4997,7 @@ export default function App() {
         return;
     }
 
-    const ring = rings.find(r => r.ringNumber === ringNumber);
+    const ring = ringsRef.current.find(r => r.ringNumber === ringNumber);
     const targetSyncRing = ring?.currentBout?.originalRing || ringNumber;
 
     setRings(prev => {
@@ -5082,24 +5090,29 @@ export default function App() {
   // ============================================================================
   // WAYCHAMP PSS / OVR BACKGROUND BRIDGE SYNC & RESULT HANDLERS
   // ============================================================================
-  const syncWaychampRingsToServer = async () => {
+  const syncWaychampRingsToServer = async (force = false) => {
     try {
       const activeRings = rings.filter(r => !r.isDeleted && r.ringNumber <= visibleRingsCount);
       const eventQueue = boutQueue
         .filter(q => !currentEventId || !q.data?.eventId || q.data.eventId === currentEventId)
         .map(q => q.data);
       const eventHistory = matchHistory.filter(h => !currentEventId || !h.eventId || h.eventId === currentEventId);
-      await fetch('/api/waychamp/sync-rings', {
+      const payloadStr = JSON.stringify({
+        eventName: getCurrentEventName() || displayEventName || '',
+        eventDate: getCurrentEventDate() || '',
+        rings: activeRings,
+        boutQueue: eventQueue,
+        matchHistory: eventHistory,
+      });
+      if (!force && payloadStr === lastWaychampSyncPayloadRef.current) return;
+      const res = await fetch('/api/waychamp/sync-rings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          eventName: getCurrentEventName() || displayEventName || '',
-          eventDate: getCurrentEventDate() || '',
-          rings: activeRings,
-          boutQueue: eventQueue,
-          matchHistory: eventHistory,
-        }),
+        body: payloadStr,
       });
+      if (res.ok) {
+        lastWaychampSyncPayloadRef.current = payloadStr;
+      }
     } catch {
       // ignore network error when offline
     }
@@ -5130,51 +5143,78 @@ export default function App() {
       const json: WaychampStatusResponse = await res.json();
       setWaychampStatusData(json);
 
-      // Sync live round scores pushed from Waychamp into active ring bouts when boutNumber matches
+      // Sync live round scores & round winners (R1, R2, R3) pushed from Waychamp into active ring bouts
       if (json.enabled && json.liveMatStatus) {
+        const latestRings = ringsRef.current;
         Object.values(json.liveMatStatus).forEach((matStat) => {
-          if (!matStat.boutNumber || (matStat.blueScore === undefined && matStat.redScore === undefined)) return;
-          const targetRing = rings.find(
+          if (!matStat.boutNumber) return;
+          const targetRing = latestRings.find(
             r => !r.isDeleted && Number(r.ringNumber) === Number(matStat.ringNumber) && r.currentBout && isBoutMatch(r.currentBout.bout, matStat.boutNumber!)
           );
           if (!targetRing?.currentBout) return;
 
-          const roundNum = Math.min(3, Math.max(1, Number(matStat.round) || 1));
-          const scoreSig = `${targetRing.ringNumber}_${targetRing.currentBout.bout}_r${roundNum}_${matStat.blueScore ?? ''}_${matStat.redScore ?? ''}`;
-          if (lastWaychampScoreSyncRef.current[matStat.mat] === scoreSig) return;
-          lastWaychampScoreSyncRef.current[matStat.mat] = scoreSig;
-
           const currentPts = targetRing.currentBout.points || {};
-          const nextPts = {
-            ...currentPts,
-            ...(roundNum === 1 ? {
-              ...(matStat.blueScore !== undefined ? { r1Blue: String(matStat.blueScore) } : {}),
-              ...(matStat.redScore !== undefined ? { r1Red: String(matStat.redScore) } : {}),
-            } : roundNum === 2 ? {
-              ...(matStat.blueScore !== undefined ? { r2Blue: String(matStat.blueScore) } : {}),
-              ...(matStat.redScore !== undefined ? { r2Red: String(matStat.redScore) } : {}),
-            } : {
-              ...(matStat.blueScore !== undefined ? { r3Blue: String(matStat.blueScore) } : {}),
-              ...(matStat.redScore !== undefined ? { r3Red: String(matStat.redScore) } : {}),
-            }),
-          };
-          handlePointsUpdateApp(targetRing.ringNumber, targetRing.currentBout.bout, nextPts);
+          const nextPts = { ...currentPts };
+          let changed = false;
+
+          // 1) Apply every preserved round from roundScores (prevents missing R1/R2 between polls)
+          if (matStat.roundScores) {
+            (['1', '2', '3'] as const).forEach((rKey) => {
+              const rs = matStat.roundScores?.[rKey];
+              if (!rs) return;
+              const bKey = rKey === '1' ? 'r1Blue' : rKey === '2' ? 'r2Blue' : 'r3Blue';
+              const rdKey = rKey === '1' ? 'r1Red' : rKey === '2' ? 'r2Red' : 'r3Red';
+              const wKey = rKey === '1' ? 'r1Winner' : rKey === '2' ? 'r2Winner' : 'r3Winner';
+              if (rs.blue !== undefined && String(nextPts[bKey] ?? '') !== String(rs.blue)) {
+                nextPts[bKey] = String(rs.blue);
+                changed = true;
+              }
+              if (rs.red !== undefined && String(nextPts[rdKey] ?? '') !== String(rs.red)) {
+                nextPts[rdKey] = String(rs.red);
+                changed = true;
+              }
+              if ((rs.winner === 'Blue' || rs.winner === 'Red') && nextPts[wKey] !== rs.winner) {
+                nextPts[wKey] = rs.winner;
+                changed = true;
+              }
+            });
+          }
+
+          // 2) Ensure latest active round score is always reflected
+          if (matStat.blueScore !== undefined || matStat.redScore !== undefined) {
+            const roundNum = Math.min(3, Math.max(1, Number(matStat.round) || 1));
+            const bKey = roundNum === 1 ? 'r1Blue' : roundNum === 2 ? 'r2Blue' : 'r3Blue';
+            const rdKey = roundNum === 1 ? 'r1Red' : roundNum === 2 ? 'r2Red' : 'r3Red';
+            if (matStat.blueScore !== undefined && String(nextPts[bKey] ?? '') !== String(matStat.blueScore)) {
+              nextPts[bKey] = String(matStat.blueScore);
+              changed = true;
+            }
+            if (matStat.redScore !== undefined && String(nextPts[rdKey] ?? '') !== String(matStat.redScore)) {
+              nextPts[rdKey] = String(matStat.redScore);
+              changed = true;
+            }
+          }
+
+          if (!changed) return;
+          lastWaychampScoreSyncRef.current[matStat.mat] = JSON.stringify(nextPts);
+          handlePointsUpdateAppRef.current(targetRing.ringNumber, targetRing.currentBout.bout, nextPts);
         });
       }
 
       // Auto-apply incoming winners if Admin enabled Auto-Apply
-      if (json.enabled && waychampAutoApply && Array.isArray(json.pendingResults) && json.pendingResults.length > 0) {
+      if (json.enabled && waychampAutoApplyRef.current && Array.isArray(json.pendingResults) && json.pendingResults.length > 0) {
+        const latestRings = ringsRef.current;
         const ackedIds: string[] = [];
         for (const pending of json.pendingResults) {
           if (pending.winner === 'tie') continue;
           if (processedWaychampResultIdsRef.current.has(pending.id)) continue;
-          const targetRing = rings.find(
+          const targetRing = latestRings.find(
             r => !r.isDeleted && Number(r.ringNumber) === Number(pending.ringNumber) && r.currentBout && isBoutMatch(r.currentBout.bout, pending.boutNumber)
           );
           if (targetRing?.currentBout) {
             processedWaychampResultIdsRef.current.add(pending.id);
             ackedIds.push(pending.id);
-            await executeWinnerSelect(
+            await executeWinnerSelectRef.current(
               targetRing.ringNumber,
               targetRing.currentBout.bout,
               pending.winner === 'red' ? 'Red' : 'Blue',
@@ -5203,7 +5243,7 @@ export default function App() {
         body: JSON.stringify({ enabled: next, autoApplyWinner: waychampAutoApply }),
       });
       if (next) {
-        await syncWaychampRingsToServer();
+        await syncWaychampRingsToServer(true);
       }
       await fetchWaychampStatus();
     } catch {
@@ -5314,13 +5354,16 @@ export default function App() {
   useEffect(() => {
     if (user?.role !== 'admin' || !waychampEnabled || isFirestoreQuotaExceeded) return;
     const t = setTimeout(() => {
-      syncWaychampRingsToServer();
-    }, 2000);
+      syncWaychampRingsToServer(false);
+    }, 5000);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user?.role, waychampEnabled, isFirestoreQuotaExceeded, rings, boutQueue, matchHistory, currentEventId, visibleRingsCount, displayEventName]);
 
-  // Poll incoming Waychamp traffic every 10s while ON & tab is visible (avoids rings feedback loop & quota drain)
+  handlePointsUpdateAppRef.current = handlePointsUpdateApp;
+  executeWinnerSelectRef.current = executeWinnerSelect;
+
+  // Poll incoming Waychamp traffic every 10s while ON & tab is visible (uses refs to avoid stale closures & quota drain)
   useEffect(() => {
     if (user?.role !== 'admin' || !waychampEnabled || isFirestoreQuotaExceeded) return;
     const pollIfVisible = () => {
@@ -6534,18 +6577,32 @@ export default function App() {
             </button>
           </div>
           {user?.role === 'admin' && (
-            <button 
-              onClick={() => setActiveTab('settings')}
-              className={cn(
-                "w-full flex items-center gap-3 px-4 py-2.5 rounded-xl text-sm font-bold transition-all group",
-                activeTab === 'settings' 
-                  ? "bg-red-50 text-red-600" 
-                  : "text-slate-500 hover:bg-slate-50 hover:text-slate-700"
-              )}
-            >
-              <Settings size={20} className="group-hover:rotate-45 transition-transform duration-300" />
-              Settings
-            </button>
+            <>
+              <button 
+                onClick={() => setActiveTab('settings')}
+                className={cn(
+                  "w-full flex items-center gap-3 px-4 py-2.5 rounded-xl text-sm font-bold transition-all group",
+                  activeTab === 'settings' 
+                    ? "bg-red-50 text-red-600" 
+                    : "text-slate-500 hover:bg-slate-50 hover:text-slate-700"
+                )}
+              >
+                <Settings size={20} className="group-hover:rotate-45 transition-transform duration-300" />
+                Settings
+              </button>
+              <button 
+                onClick={() => setActiveTab('waychamp-api')}
+                className={cn(
+                  "w-full flex items-center gap-3 px-4 py-2.5 rounded-xl text-sm font-bold transition-all group text-left",
+                  activeTab === 'waychamp-api' 
+                    ? "bg-red-50 text-red-600" 
+                    : "text-slate-500 hover:bg-slate-50 hover:text-slate-700"
+                )}
+              >
+                <Link2 size={18} className="flex-shrink-0" />
+                <span className="leading-tight">Waychamp/OVR API Integration</span>
+              </button>
+            </>
           )}
         </div>
 
@@ -7870,7 +7927,7 @@ export default function App() {
             </div>
           )}
 
-          {activeTab === 'settings' && user?.role === 'admin' && (
+          {activeTab === 'waychamp-api' && user?.role === 'admin' && (
             <div className="max-w-4xl mx-auto space-y-8">
               <WaychampSettings
                 rings={rings.filter(r => !r.isDeleted && r.ringNumber <= visibleRingsCount)}
@@ -7882,13 +7939,18 @@ export default function App() {
                 statusData={waychampStatusData}
                 onToggleEnabled={handleToggleWaychampEnabled}
                 onToggleAutoApply={handleToggleWaychampAutoApply}
-                onSyncNow={syncWaychampRingsToServer}
+                onSyncNow={() => syncWaychampRingsToServer(true)}
                 onRefreshStatus={fetchWaychampStatus}
                 onApplyPendingResult={handleApplyWaychampPendingResult}
                 onDismissPendingResult={handleDismissWaychampPendingResult}
                 onApplyPoomsaeResult={handleApplyWaychampPoomsaeResult}
                 onDismissPoomsaeResult={handleDismissWaychampPoomsaeResult}
               />
+            </div>
+          )}
+
+          {activeTab === 'settings' && user?.role === 'admin' && (
+            <div className="max-w-4xl mx-auto space-y-8">
               <div className="bg-white p-8 rounded-2xl border border-slate-200 shadow-sm space-y-6">
                 <h3 className="text-xl font-bold flex items-center gap-2">
                   <Settings size={24} className="text-slate-400" />
