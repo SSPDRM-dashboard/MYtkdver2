@@ -176,8 +176,16 @@ const DEFAULT_WAYCHAMP_STATE: WaychampPersistedState = {
 
 const MAX_BODY_BYTES = 256 * 1024;
 const MAX_LOGS = 30;
-const MAX_PENDING_RESULTS = 30;
-const MAX_RAW_PAYLOAD_CHARS = 1800;
+const MAX_PENDING_RESULTS = 10;
+const MAX_RAW_PAYLOAD_CHARS = 1200;
+const MEMORY_LOGS: WaychampLogEntry[] = [];
+
+function pushMemoryLog(entry: WaychampLogEntry) {
+  MEMORY_LOGS.unshift(entry);
+  if (MEMORY_LOGS.length > MAX_LOGS) {
+    MEMORY_LOGS.length = MAX_LOGS;
+  }
+}
 
 let cachedFbConfig: FirebaseRuntimeConfig | null = null;
 
@@ -388,17 +396,35 @@ async function batchGetSyncDocs(keys: string[], bypassCache = false): Promise<Re
   return out;
 }
 
+function compactMatStatusForStorage(map: Record<string, WaychampMatStatus>): Record<string, WaychampMatStatus> {
+  const out: Record<string, WaychampMatStatus> = {};
+  if (!map || typeof map !== "object") return out;
+  for (const [k, s] of Object.entries(map)) {
+    if (!s || typeof s !== "object") continue;
+    const { rawPayload: _drop, ...compact } = s;
+    out[k] = compact;
+  }
+  return out;
+}
+
+function compactPendingResultsForStorage(items: WaychampPendingResult[]): WaychampPendingResult[] {
+  if (!Array.isArray(items)) return [];
+  return items.slice(0, MAX_PENDING_RESULTS).map(({ rawPayload: _drop, ...rest }) => rest);
+}
+
 async function saveWaychampState(state: WaychampPersistedState): Promise<void> {
   const { base, keyQuery } = getFirestoreBaseUrl();
+  // Keep Firestore doc ultra-compact (~1-2 KiB) for Enterprise 1 KiB write units:
+  // debug logs live in MEMORY_LOGS and rawPayload blobs are never persisted to Firestore.
   const sanitized: WaychampPersistedState = {
     enabled: Boolean(state.enabled),
     autoApplyWinner: Boolean(state.autoApplyWinner),
     eventName: String(state.eventName || "").slice(0, 200),
     eventDate: String(state.eventDate || "").slice(0, 50),
     lastSyncedAt: state.lastSyncedAt || null,
-    liveMatStatus: state.liveMatStatus && typeof state.liveMatStatus === "object" ? state.liveMatStatus : {},
-    incomingLogs: Array.isArray(state.incomingLogs) ? state.incomingLogs.slice(0, MAX_LOGS) : [],
-    pendingResults: Array.isArray(state.pendingResults) ? state.pendingResults.slice(0, MAX_PENDING_RESULTS) : [],
+    liveMatStatus: compactMatStatusForStorage(state.liveMatStatus),
+    incomingLogs: [],
+    pendingResults: compactPendingResultsForStorage(state.pendingResults),
     pendingPoomsaeResults: Array.isArray(state.pendingPoomsaeResults)
       ? state.pendingPoomsaeResults.slice(0, MAX_PENDING_RESULTS)
       : [],
@@ -977,12 +1003,34 @@ function applyIncomingUpdateToState(
   const resolvedBout =
     parsed.boutNumber ?? prev?.boutNumber ?? (ringObj?.currentBout?.bout ? String(ringObj.currentBout.bout) : undefined);
 
-  const sameBoutAsPrev = Boolean(prev?.boutNumber && resolvedBout && String(prev.boutNumber).trim().toUpperCase() === String(resolvedBout).trim().toUpperCase());
-  const roundScores: Record<string, { blue?: number; red?: number; winner?: "Blue" | "Red" | ""; ended?: boolean }> =
-    sameBoutAsPrev && prev?.roundScores ? JSON.parse(JSON.stringify(prev.roundScores)) : {};
-
+  const sameBoutAsPrev = Boolean(
+    prev?.boutNumber &&
+    resolvedBout &&
+    String(prev.boutNumber).trim().toUpperCase() === String(resolvedBout).trim().toUpperCase()
+  );
   const roundNumRaw = Number(parsed.round ?? body?.roundNumber ?? body?.RoundNumber);
   const eventTypeUpper = String(parsed.eventType || body?.eventType || body?.EventType || "").trim().toUpperCase();
+  const isNewMatchEvent =
+    eventTypeUpper === "NEW_MATCH_CONFIGURED" ||
+    eventTypeUpper === "START_MATCH" ||
+    eventTypeUpper === "MATCH_CONFIGURED" ||
+    eventTypeUpper === "RESET_MATCH";
+  const prevRoundNum = Number(prev?.round);
+  const isMatchRestartedAtR1 =
+    sameBoutAsPrev &&
+    method !== "GET" &&
+    Number.isFinite(roundNumRaw) &&
+    roundNumRaw === 1 &&
+    Number.isFinite(prevRoundNum) &&
+    prevRoundNum >= 2 &&
+    (eventTypeUpper === "START_ROUND" ||
+      eventTypeUpper === "NEXT_ROUND" ||
+      (parsed.blueScore === 0 && parsed.redScore === 0));
+  const shouldResetMatchRounds = !sameBoutAsPrev || isNewMatchEvent || isMatchRestartedAtR1;
+
+  const roundScores: Record<string, { blue?: number; red?: number; winner?: "Blue" | "Red" | ""; ended?: boolean }> =
+    !shouldResetMatchRounds && prev?.roundScores ? JSON.parse(JSON.stringify(prev.roundScores)) : {};
+
   const explicitRoundWinRaw = String(body?.RoundWin ?? body?.roundWin ?? body?.roundWinner ?? "").trim().toUpperCase();
   const explicitRoundWinner: "Blue" | "Red" | "" =
     explicitRoundWinRaw.includes("BLUE") || explicitRoundWinRaw.includes("CHUNG")
@@ -991,8 +1039,8 @@ function applyIncomingUpdateToState(
         ? "Red"
         : "";
 
-  const prevBlueRw = sameBoutAsPrev ? Number(prev?.blueRoundsWon ?? 0) : 0;
-  const prevRedRw = sameBoutAsPrev ? Number(prev?.redRoundsWon ?? 0) : 0;
+  const prevBlueRw = shouldResetMatchRounds ? 0 : Number(prev?.blueRoundsWon ?? 0);
+  const prevRedRw = shouldResetMatchRounds ? 0 : Number(prev?.redRoundsWon ?? 0);
   const nextBlueRw = parsed.blueRoundsWon !== undefined ? Number(parsed.blueRoundsWon) : prevBlueRw;
   const nextRedRw = parsed.redRoundsWon !== undefined ? Number(parsed.redRoundsWon) : prevRedRw;
   const rwDeltaWinner: "Blue" | "Red" | "" =
@@ -1007,7 +1055,7 @@ function applyIncomingUpdateToState(
       eventTypeUpper === "ROUND_FINISHED" ||
       eventTypeUpper === "MATCH_FINISHED" ||
       eventTypeUpper === "MATCH_END";
-    const isResetEvent = eventTypeUpper === "NEXT_ROUND" || eventTypeUpper === "START_ROUND";
+    const isResetEvent = eventTypeUpper === "NEXT_ROUND" || eventTypeUpper === "START_ROUND" || isNewMatchEvent;
 
     if (parsed.blueScore !== undefined && (!cur.ended || !isResetEvent || parsed.blueScore > 0)) {
       cur.blue = parsed.blueScore;
@@ -1045,6 +1093,18 @@ function applyIncomingUpdateToState(
     }
   }
 
+  // If currently in an active round before match end, strip any impossible future rounds from stale state
+  const isMatchEndOrWinner =
+    Boolean(parsed.winner) ||
+    eventTypeUpper === "MATCH_FINISHED" ||
+    eventTypeUpper === "MATCH_END" ||
+    eventTypeUpper === "END_MATCH";
+  if (!isMatchEndOrWinner && Number.isFinite(roundNumRaw) && roundNumRaw >= 1 && roundNumRaw < 3) {
+    for (let r = Math.floor(roundNumRaw) + 1; r <= 3; r++) {
+      delete roundScores[String(r)];
+    }
+  }
+
   state.liveMatStatus[mat] = {
     mat,
     ringNumber,
@@ -1054,28 +1114,28 @@ function applyIncomingUpdateToState(
       endpoint === "ovr" && method === "GET"
         ? "OVR Poll / Connection Check"
         : parsed.action || (endpoint === "result" ? "Match Result" : `HTTP Match Action (${method})`),
-    eventType: parsed.eventType ?? prev?.eventType,
+    eventType: parsed.eventType ?? (shouldResetMatchRounds ? undefined : prev?.eventType),
     boutNumber: resolvedBout,
-    internalId: parsed.internalId ?? prev?.internalId,
-    phase: parsed.phase ?? prev?.phase,
-    round: parsed.round ?? prev?.round,
-    timer: parsed.timer ?? prev?.timer,
-    blueName: parsed.blueName ?? prev?.blueName,
-    redName: parsed.redName ?? prev?.redName,
-    blueScore: parsed.blueScore ?? prev?.blueScore,
-    redScore: parsed.redScore ?? prev?.redScore,
-    blueGamJeom: parsed.blueGamJeom ?? prev?.blueGamJeom,
-    redGamJeom: parsed.redGamJeom ?? prev?.redGamJeom,
-    blueRoundsWon: parsed.blueRoundsWon ?? prev?.blueRoundsWon,
-    redRoundsWon: parsed.redRoundsWon ?? prev?.redRoundsWon,
-    blueBodyLevel: parsed.blueBodyLevel ?? prev?.blueBodyLevel,
-    blueHeadLevel: parsed.blueHeadLevel ?? prev?.blueHeadLevel,
-    bluePunchLevel: parsed.bluePunchLevel ?? prev?.bluePunchLevel,
-    redBodyLevel: parsed.redBodyLevel ?? prev?.redBodyLevel,
-    redHeadLevel: parsed.redHeadLevel ?? prev?.redHeadLevel,
-    redPunchLevel: parsed.redPunchLevel ?? prev?.redPunchLevel,
-    winner: parsed.winner ?? (method !== "GET" ? null : prev?.winner) ?? null,
-    winType: parsed.winType ?? prev?.winType,
+    internalId: parsed.internalId ?? (shouldResetMatchRounds ? undefined : prev?.internalId),
+    phase: parsed.phase ?? (shouldResetMatchRounds ? undefined : prev?.phase),
+    round: parsed.round ?? (shouldResetMatchRounds ? undefined : prev?.round),
+    timer: parsed.timer ?? (shouldResetMatchRounds ? undefined : prev?.timer),
+    blueName: parsed.blueName ?? (shouldResetMatchRounds ? undefined : prev?.blueName),
+    redName: parsed.redName ?? (shouldResetMatchRounds ? undefined : prev?.redName),
+    blueScore: parsed.blueScore ?? (shouldResetMatchRounds ? undefined : prev?.blueScore),
+    redScore: parsed.redScore ?? (shouldResetMatchRounds ? undefined : prev?.redScore),
+    blueGamJeom: parsed.blueGamJeom ?? (shouldResetMatchRounds ? undefined : prev?.blueGamJeom),
+    redGamJeom: parsed.redGamJeom ?? (shouldResetMatchRounds ? undefined : prev?.redGamJeom),
+    blueRoundsWon: parsed.blueRoundsWon ?? (shouldResetMatchRounds ? undefined : prev?.blueRoundsWon),
+    redRoundsWon: parsed.redRoundsWon ?? (shouldResetMatchRounds ? undefined : prev?.redRoundsWon),
+    blueBodyLevel: parsed.blueBodyLevel ?? (shouldResetMatchRounds ? undefined : prev?.blueBodyLevel),
+    blueHeadLevel: parsed.blueHeadLevel ?? (shouldResetMatchRounds ? undefined : prev?.blueHeadLevel),
+    bluePunchLevel: parsed.bluePunchLevel ?? (shouldResetMatchRounds ? undefined : prev?.bluePunchLevel),
+    redBodyLevel: parsed.redBodyLevel ?? (shouldResetMatchRounds ? undefined : prev?.redBodyLevel),
+    redHeadLevel: parsed.redHeadLevel ?? (shouldResetMatchRounds ? undefined : prev?.redHeadLevel),
+    redPunchLevel: parsed.redPunchLevel ?? (shouldResetMatchRounds ? undefined : prev?.redPunchLevel),
+    winner: parsed.winner ?? (shouldResetMatchRounds || method !== "GET" ? null : prev?.winner) ?? null,
+    winType: parsed.winType ?? (shouldResetMatchRounds ? undefined : prev?.winType),
     roundScores,
     rawPayload: clampRawPayload(method === "GET" ? query : body),
   };
@@ -1110,7 +1170,7 @@ function applyIncomingUpdateToState(
     }
   }
 
-  state.incomingLogs.unshift({
+  pushMemoryLog({
     id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     timestamp: nowIso,
     endpoint,
@@ -1126,9 +1186,6 @@ function applyIncomingUpdateToState(
             parsed.round !== undefined ? ` R${parsed.round}` : ""
           }${parsed.winner ? ` — Winner: ${parsed.winner.toUpperCase()}${parsed.winType ? ` (${parsed.winType})` : ""}` : ""}`,
   });
-  if (state.incomingLogs.length > MAX_LOGS) {
-    state.incomingLogs.length = MAX_LOGS;
-  }
 
   return { nowIso, resolvedBout };
 }
@@ -1275,8 +1332,8 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
             roundScores: stat.roundScores ? JSON.parse(JSON.stringify(stat.roundScores)) : {},
           };
           const boutKey = String(stat.boutNumber || "").trim().toUpperCase();
-          if (boutKey && Array.isArray(wc.incomingLogs)) {
-            const logsOldestFirst = [...wc.incomingLogs]
+          if (boutKey && MEMORY_LOGS.length > 0) {
+            const logsOldestFirst = [...MEMORY_LOGS]
               .filter(
                 (l) =>
                   l.mat === mKey &&
@@ -1289,10 +1346,21 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
             let prevRRw = 0;
             for (const entry of logsOldestFirst) {
               const b = entry.body;
+              const ev = String(b.eventType ?? b.EventType ?? "").trim().toUpperCase();
+              const isNewMatch =
+                ev === "NEW_MATCH_CONFIGURED" ||
+                ev === "START_MATCH" ||
+                ev === "MATCH_CONFIGURED" ||
+                ev === "RESET_MATCH";
+              if (isNewMatch) {
+                copy.roundScores = {};
+                prevBRw = 0;
+                prevRRw = 0;
+                continue;
+              }
               const rNum = Number(b.roundNumber ?? b.RoundNumber ?? b.round);
               if (!Number.isFinite(rNum) || rNum < 1 || rNum > 3) continue;
               const rKey = String(Math.floor(rNum));
-              const ev = String(b.eventType ?? b.EventType ?? "").trim().toUpperCase();
               const isEnd =
                 ev === "END_ROUND" || ev === "ROUND_END" || ev === "ROUND_FINISHED" || ev === "MATCH_FINISHED" || ev === "MATCH_END";
               const isReset = ev === "NEXT_ROUND" || ev === "START_ROUND";
@@ -1336,6 +1404,27 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
               }
             }
           }
+          // Self-heal stale future rounds/winners left over from a previous match (e.g. Match in R1 still carrying old R2/R3 or R1 winner)
+          const activeRoundNum = Number(copy.round);
+          const statEvUpper = String(copy.eventType || "").trim().toUpperCase();
+          const isStatMatchFinished =
+            Boolean(copy.winner) ||
+            statEvUpper === "MATCH_FINISHED" ||
+            statEvUpper === "MATCH_END" ||
+            statEvUpper === "END_MATCH";
+          const isStatRoundEnded =
+            statEvUpper === "END_ROUND" ||
+            statEvUpper === "ROUND_END" ||
+            statEvUpper === "ROUND_FINISHED";
+          if (!isStatMatchFinished && Number.isFinite(activeRoundNum) && activeRoundNum >= 1 && activeRoundNum <= 3 && copy.roundScores) {
+            const aKey = String(Math.floor(activeRoundNum));
+            for (let r = Math.floor(activeRoundNum) + 1; r <= 3; r++) {
+              delete copy.roundScores[String(r)];
+            }
+            if (!isStatRoundEnded && copy.roundScores[aKey] && !copy.roundScores[aKey].ended) {
+              delete copy.roundScores[aKey].winner;
+            }
+          }
           enrichedLiveMatStatus[mKey] = copy;
         }
         return sendJson(res, 200, {
@@ -1349,7 +1438,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
           syncedQueueCount: 0,
           lastSyncedAt: wc.lastSyncedAt || new Date().toISOString(),
           liveMatStatus: enrichedLiveMatStatus,
-          incomingLogs: wc.incomingLogs,
+          incomingLogs: MEMORY_LOGS,
           pendingResults: wc.pendingResults,
           pendingPoomsaeResults: wc.pendingPoomsaeResults,
         });
@@ -1374,8 +1463,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       if (pathname === "/api/waychamp/sync-rings" && method === "POST") {
         const nextName = typeof body?.eventName === "string" ? body.eventName : wc.eventName;
         const nextDate = typeof body?.eventDate === "string" ? body.eventDate : wc.eventDate;
-        const lastMs = wc.lastSyncedAt ? Date.parse(wc.lastSyncedAt) : 0;
-        const shouldWrite = nextName !== wc.eventName || nextDate !== wc.eventDate || Date.now() - lastMs > 300_000;
+        const shouldWrite = nextName !== wc.eventName || nextDate !== wc.eventDate;
         if (shouldWrite) {
           wc.eventName = nextName;
           wc.eventDate = nextDate;
@@ -1391,6 +1479,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       }
 
       if (pathname === "/api/waychamp/clear-logs" && method === "POST") {
+        MEMORY_LOGS.length = 0;
         wc.incomingLogs = [];
         wc.pendingResults = [];
         wc.pendingPoomsaeResults = [];
@@ -1492,7 +1581,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       }
       const nowIso = new Date().toISOString();
       if (shouldAllowThrottledWrite("ping_ovr_venue", PING_WRITE_THROTTLE_MS)) {
-        wc.incomingLogs.unshift({
+        pushMemoryLog({
           id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
           timestamp: nowIso,
           endpoint: "ovr",
@@ -1503,7 +1592,6 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
           body: {},
           summary: "OVR Venue Mgmt PING → Available (200)",
         });
-        await saveWaychampState(wc);
       }
       return sendJson(res, 200, {
         status: "Available",
@@ -1549,7 +1637,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         );
         const nowIso = new Date().toISOString();
         if (shouldAllowThrottledWrite(`ovr_list_${mat}`, LIST_WRITE_THROTTLE_MS)) {
-          wc.incomingLogs.unshift({
+          pushMemoryLog({
             id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
             timestamp: nowIso,
             endpoint: "ovr",
@@ -1560,7 +1648,6 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
             body: {},
             summary: `OVR List Mat ${mat} (Ring ${ringNumber}, raw "${rawVenueMat}") → ${configs.length} matches`,
           });
-          await saveWaychampState(wc);
         }
         return sendJson(res, 200, configs);
       }
@@ -1615,7 +1702,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
           : null);
 
       const nowIso = new Date().toISOString();
-      wc.incomingLogs.unshift({
+      pushMemoryLog({
         id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         timestamp: nowIso,
         endpoint: "ovr",
@@ -1629,20 +1716,35 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
           : `OVR Load Match Mat ${mat} (Ring ${ringNumber}, raw "${rawVenueMat}") → No bout available`,
       });
       if (sourceBout) {
-        wc.liveMatStatus[mat] = {
-          ...(wc.liveMatStatus[mat] || {}),
-          mat,
-          ringNumber,
-          connected: true,
-          lastSeenAt: nowIso,
-          lastAction: `Loaded Match #${sourceBout.bout} into Waychamp`,
-          boutNumber: String(sourceBout.bout),
-          blueName: String(sourceBout.blue_name || ""),
-          redName: String(sourceBout.red_name || ""),
-          winner: wc.liveMatStatus[mat]?.winner ?? null,
-        };
+        const nextBoutStr = String(sourceBout.bout);
+        const prevMat = wc.liveMatStatus[mat];
+        const isSameBout = Boolean(
+          prevMat?.boutNumber &&
+          String(prevMat.boutNumber).trim().toUpperCase() === nextBoutStr.trim().toUpperCase()
+        );
+        if (!isSameBout) {
+          wc.liveMatStatus[mat] = {
+            mat,
+            ringNumber,
+            connected: true,
+            lastSeenAt: nowIso,
+            lastAction: `Loaded Match #${nextBoutStr} into Waychamp`,
+            boutNumber: nextBoutStr,
+            blueName: String(sourceBout.blue_name || ""),
+            redName: String(sourceBout.red_name || ""),
+            round: 1,
+            blueScore: 0,
+            redScore: 0,
+            blueGamJeom: 0,
+            redGamJeom: 0,
+            blueRoundsWon: 0,
+            redRoundsWon: 0,
+            winner: null,
+            roundScores: {},
+          };
+          await saveWaychampState(wc);
+        }
       }
-      await saveWaychampState(wc);
 
       if (!sourceBout) {
         return sendJson(res, 404, {
@@ -1721,7 +1823,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       }
 
       if (shouldAllowThrottledWrite(`schedule_${explicitMat ? mat : "ALL"}`, LIST_WRITE_THROTTLE_MS)) {
-        wc.incomingLogs.unshift({
+        pushMemoryLog({
           id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
           timestamp: nowIso,
           endpoint: "schedule",
@@ -1732,7 +1834,6 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
           body: {},
           summary: `Schedule GET (${explicitMat ? `Mat ${mat}` : "All Mats"}, ${statusFilter}) → ${bouts.length} bouts`,
         });
-        await saveWaychampState(wc);
       }
 
       return sendJson(res, 200, {
@@ -1766,7 +1867,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         const nowIso = new Date().toISOString();
         const { mat, ringNumber } = extractMatWithFallback(pathMat, query, body, rings, boutQueue);
         if (shouldAllowThrottledWrite(`ping_ma_listener_${mat}`, PING_WRITE_THROTTLE_MS)) {
-          wc.incomingLogs.unshift({
+          pushMemoryLog({
             id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
             timestamp: nowIso,
             endpoint: "events-listener",
@@ -1777,7 +1878,6 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
             body: clampRawPayload(body),
             summary: `HTTP Match Action Events Listener PING (Mat ${mat} / Ring ${ringNumber}) → Available (200)`,
           });
-          await saveWaychampState(wc);
         }
         return sendJson(res, 200, {
           status: "Available",
@@ -1937,7 +2037,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         const nowIso = new Date().toISOString();
         const { mat, ringNumber } = extractMatWithFallback(pathMat, query, body, rings, boutQueue);
         if (shouldAllowThrottledWrite(`ping_listener_${mat}`, PING_WRITE_THROTTLE_MS)) {
-          wc.incomingLogs.unshift({
+          pushMemoryLog({
             id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
             timestamp: nowIso,
             endpoint: "events-listener",
@@ -1948,7 +2048,6 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
             body: clampRawPayload(body),
             summary: `Events Listener ${rest === "ping" ? "PING" : "CONNECT"} (Mat ${mat} / Ring ${ringNumber}) → Available (200)`,
           });
-          await saveWaychampState(wc);
         }
         return sendJson(res, 200, {
           status: "Available",
@@ -2050,7 +2149,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       if (rest === "" || rest.toLowerCase() === "ping") {
         const nowIso = new Date().toISOString();
         if (shouldAllowThrottledWrite("ping_poomsae", PING_WRITE_THROTTLE_MS)) {
-          wc.incomingLogs.unshift({
+          pushMemoryLog({
             id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
             timestamp: nowIso,
             endpoint: "poomsae",
@@ -2061,7 +2160,6 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
             body: {},
             summary: "Poomsae V1.3 PING → Available (200)",
           });
-          await saveWaychampState(wc);
         }
         return sendJson(res, 200, {
           status: "Available",
@@ -2144,7 +2242,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
             };
           });
           const nowIso = new Date().toISOString();
-          wc.incomingLogs.unshift({
+          pushMemoryLog({
             id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
             timestamp: nowIso,
             endpoint: "poomsae",
@@ -2155,7 +2253,6 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
             body: {},
             summary: `Poomsae DP Pull Mat ${mat} (Ring ${ringNumber}) → ${payload.length} solo bouts`,
           });
-          await saveWaychampState(wc);
           return sendJson(res, 200, payload);
         }
 
@@ -2207,7 +2304,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
             };
           });
           const nowIso = new Date().toISOString();
-          wc.incomingLogs.unshift({
+          pushMemoryLog({
             id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
             timestamp: nowIso,
             endpoint: "poomsae",
@@ -2218,7 +2315,6 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
             body: {},
             summary: `Poomsae SP Pull Mat ${mat} (Ring ${ringNumber}) → ${payload.length} pair bouts`,
           });
-          await saveWaychampState(wc);
           return sendJson(res, 200, payload);
         }
 
@@ -2299,7 +2395,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         if (wc.pendingPoomsaeResults.length > MAX_PENDING_RESULTS) {
           wc.pendingPoomsaeResults.length = MAX_PENDING_RESULTS;
         }
-        wc.incomingLogs.unshift({
+        pushMemoryLog({
           id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
           timestamp: nowIso,
           endpoint: "poomsae",

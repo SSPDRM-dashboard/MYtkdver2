@@ -5159,7 +5159,38 @@ export default function App() {
           const nextPts = { ...currentPts };
           let changed = false;
 
-          // 1) Apply every preserved round from roundScores (prevents missing R1/R2 between polls)
+          const activeRoundNum = Number(matStat.round);
+          const evUpper = String(matStat.eventType || '').trim().toUpperCase();
+          const isMatchFinished =
+            Boolean(matStat.winner) ||
+            evUpper === 'MATCH_FINISHED' ||
+            evUpper === 'MATCH_END' ||
+            evUpper === 'END_MATCH';
+          const isRoundEnded =
+            evUpper === 'END_ROUND' ||
+            evUpper === 'ROUND_END' ||
+            evUpper === 'ROUND_FINISHED';
+
+          // 1) Clear stale future rounds (and undecided active-round winner) left over from a previous match
+          if (!isMatchFinished && Number.isFinite(activeRoundNum) && activeRoundNum >= 1 && activeRoundNum <= 3) {
+            const activeRoundFloor = Math.floor(activeRoundNum);
+            (['1', '2', '3'] as const).forEach((rKey) => {
+              const rNum = Number(rKey);
+              const rs = matStat.roundScores?.[rKey];
+              const bKey = rKey === '1' ? 'r1Blue' : rKey === '2' ? 'r2Blue' : 'r3Blue';
+              const rdKey = rKey === '1' ? 'r1Red' : rKey === '2' ? 'r2Red' : 'r3Red';
+              const wKey = rKey === '1' ? 'r1Winner' : rKey === '2' ? 'r2Winner' : 'r3Winner';
+              if (rNum > activeRoundFloor && !rs) {
+                if (nextPts[bKey]) { nextPts[bKey] = ''; changed = true; }
+                if (nextPts[rdKey]) { nextPts[rdKey] = ''; changed = true; }
+                if (nextPts[wKey]) { nextPts[wKey] = ''; changed = true; }
+              } else if (rNum === activeRoundFloor && !isRoundEnded && !rs?.ended && !rs?.winner) {
+                if (nextPts[wKey]) { nextPts[wKey] = ''; changed = true; }
+              }
+            });
+          }
+
+          // 2) Apply every preserved round from roundScores (prevents missing R1/R2 between polls)
           if (matStat.roundScores) {
             (['1', '2', '3'] as const).forEach((rKey) => {
               const rs = matStat.roundScores?.[rKey];
@@ -5182,7 +5213,7 @@ export default function App() {
             });
           }
 
-          // 2) Ensure latest active round score is always reflected
+          // 3) Ensure latest active round score is always reflected
           if (matStat.blueScore !== undefined || matStat.redScore !== undefined) {
             const roundNum = Math.min(3, Math.max(1, Number(matStat.round) || 1));
             const bKey = roundNum === 1 ? 'r1Blue' : roundNum === 2 ? 'r2Blue' : 'r3Blue';
@@ -7016,7 +7047,7 @@ export default function App() {
                         clubs={clubs}
                         queueCount={getFilteredQueue(selectedRingObj.ringNumber).length}
                         onUpdate={(data) => handleBoutUpdate(selectedRingObj.ringNumber, data)}
-                        onPointsUpdate={(points) => handlePointsUpdateApp(selectedRingObj.ringNumber, selectedRingObj.currentBout?.bout || '', points)}
+                        onPointsUpdate={(points, boutNum) => handlePointsUpdateApp(selectedRingObj.ringNumber, boutNum ?? selectedRingObj.currentBout?.bout ?? '', points)}
                         onUpdateTotalBouts={(total) => handleUpdateTotalBouts(selectedRingObj.ringNumber, total)}
                         onStart={() => startRing(selectedRingObj.ringNumber)}
                         onDelete={user?.role === 'admin' ? () => deleteRing(selectedRingObj.ringNumber) : undefined}
@@ -7525,7 +7556,7 @@ export default function App() {
                       clubs={clubs}
                       queueCount={getFilteredQueue(ring.ringNumber).length}
                       onUpdate={(data) => handleBoutUpdate(ring.ringNumber, data)}
-                      onPointsUpdate={(points) => handlePointsUpdateApp(ring.ringNumber, ring.currentBout?.bout || '', points)}
+                      onPointsUpdate={(points, boutNum) => handlePointsUpdateApp(ring.ringNumber, boutNum ?? ring.currentBout?.bout ?? '', points)}
                       onUpdateTotalBouts={(total) => handleUpdateTotalBouts(ring.ringNumber, total)}
                       onStart={() => startRing(ring.ringNumber)}
                       onDelete={() => deleteRing(ring.ringNumber)}
@@ -7578,7 +7609,7 @@ export default function App() {
                           clubs={clubs}
                           queueCount={getFilteredQueue(ring.ringNumber).length}
                           onUpdate={(data) => handleBoutUpdate(ring.ringNumber, data)}
-                          onPointsUpdate={(points) => handlePointsUpdateApp(ring.ringNumber, ring.currentBout?.bout || '', points)}
+                          onPointsUpdate={(points, boutNum) => handlePointsUpdateApp(ring.ringNumber, boutNum ?? ring.currentBout?.bout ?? '', points)}
                           onUpdateTotalBouts={(total) => handleUpdateTotalBouts(ring.ringNumber, total)}
                           onStart={() => startRing(ring.ringNumber)}
                           onWinnerSelect={(winner, winType) => handleWinnerSelect(ring.ringNumber, ring.currentBout?.bout || 0, winner, winType)}
@@ -10097,7 +10128,7 @@ interface RingCardProps {
   clubs: string[];
   queueCount?: number;
   onUpdate: (data: MatchData) => void;
-  onPointsUpdate?: (points: any) => void;
+  onPointsUpdate?: (points: any, boutNumber?: string | number) => void;
   onUpdateTotalBouts?: (total: number) => void;
   onStart?: () => void;
   onDelete?: () => void;
@@ -10947,50 +10978,71 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
   }, [ring.currentBout?.bout]);
 
   const pointsDebounceRef = React.useRef<NodeJS.Timeout>();
+  const latestPointsRef = React.useRef(points);
+  const activeBoutRef = React.useRef<string | number | undefined>(ring.currentBout?.bout);
+  activeBoutRef.current = ring.currentBout?.bout;
+
+  // Cancel any pending debounced point save when the active bout changes or component unmounts
+  useEffect(() => {
+    if (pointsDebounceRef.current) {
+      clearTimeout(pointsDebounceRef.current);
+      pointsDebounceRef.current = undefined;
+    }
+    return () => {
+      if (pointsDebounceRef.current) {
+        clearTimeout(pointsDebounceRef.current);
+        pointsDebounceRef.current = undefined;
+      }
+    };
+  }, [ring.currentBout?.bout]);
 
   // Use an effect to sync prop changes to local points ONLY if they differ, or upon mount/new bout
   useEffect(() => {
     if (ring.currentBout?.points) {
+      const next = {
+        r1Blue: ring.currentBout.points?.r1Blue || '',
+        r1Red: ring.currentBout.points?.r1Red || '',
+        r2Blue: ring.currentBout.points?.r2Blue || '',
+        r2Red: ring.currentBout.points?.r2Red || '',
+        r3Blue: ring.currentBout.points?.r3Blue || '',
+        r3Red: ring.currentBout.points?.r3Red || '',
+        r1Winner: (ring.currentBout.points?.r1Winner || '') as 'Blue' | 'Red' | '',
+        r2Winner: (ring.currentBout.points?.r2Winner || '') as 'Blue' | 'Red' | '',
+        r3Winner: (ring.currentBout.points?.r3Winner || '') as 'Blue' | 'Red' | ''
+      };
+      latestPointsRef.current = next;
       setPoints(prev => {
-        const next = {
-          r1Blue: ring.currentBout!.points?.r1Blue || '',
-          r1Red: ring.currentBout!.points?.r1Red || '',
-          r2Blue: ring.currentBout!.points?.r2Blue || '',
-          r2Red: ring.currentBout!.points?.r2Red || '',
-          r3Blue: ring.currentBout!.points?.r3Blue || '',
-          r3Red: ring.currentBout!.points?.r3Red || '',
-          r1Winner: ring.currentBout!.points?.r1Winner || '',
-          r2Winner: ring.currentBout!.points?.r2Winner || '',
-          r3Winner: ring.currentBout!.points?.r3Winner || ''
-        };
         // Don't update if same object to avoid jumpiness
         if (JSON.stringify(prev) === JSON.stringify(next)) return prev;
         return next;
       });
     } else {
-      setPoints({ 
+      const emptyPts = {
         r1Blue: '', r1Red: '', r2Blue: '', r2Red: '', r3Blue: '', r3Red: '',
-        r1Winner: '',
-        r2Winner: '',
-        r3Winner: ''
-      });
+        r1Winner: '' as 'Blue' | 'Red' | '',
+        r2Winner: '' as 'Blue' | 'Red' | '',
+        r3Winner: '' as 'Blue' | 'Red' | ''
+      };
+      latestPointsRef.current = emptyPts;
+      setPoints(emptyPts);
     }
   }, [ring.currentBout?.bout, ring.currentBout?.points]);
 
-  const latestPointsRef = React.useRef(points);
   useEffect(() => {
     latestPointsRef.current = points;
   }, [points]);
 
   const handlePointsUpdate = () => {
     if (pointsDebounceRef.current) clearTimeout(pointsDebounceRef.current);
+    const targetBout = ring.currentBout?.bout;
+    if (targetBout === undefined || targetBout === null || targetBout === '') return;
+    const targetBoutObj = ring.currentBout;
     pointsDebounceRef.current = setTimeout(() => {
-      if (ring.currentBout) {
-        if (onPointsUpdate) {
-          onPointsUpdate(latestPointsRef.current);
-        } else {
-          onUpdate({ ...ring.currentBout, points: latestPointsRef.current });
-        }
+      if (activeBoutRef.current !== targetBout) return;
+      if (onPointsUpdate) {
+        onPointsUpdate(latestPointsRef.current, targetBout);
+      } else if (targetBoutObj) {
+        onUpdate({ ...targetBoutObj, points: latestPointsRef.current });
       }
     }, 250); // 250ms debounce to feel responsive while still protecting Google Sheets and Firestore writes from keypress spam
   };
