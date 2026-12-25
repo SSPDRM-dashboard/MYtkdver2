@@ -164,7 +164,7 @@ interface FirebaseRuntimeConfig {
 
 const DEFAULT_WAYCHAMP_STATE: WaychampPersistedState = {
   enabled: false,
-  autoApplyWinner: false,
+  autoApplyWinner: true,
   eventName: "",
   eventDate: "",
   lastSyncedAt: null,
@@ -275,9 +275,90 @@ function decodeDocFields(doc: any): Record<string, any> | null {
   return out;
 }
 
-async function batchGetSyncDocs(keys: string[]): Promise<Record<string, any>> {
+// In-memory warm-instance cache to drastically reduce Firestore reads on 10+ hour tournament days
+const SYNC_DOC_CACHE = new Map<string, { value: any; expiresAt: number }>();
+const MATCH_HISTORY_CACHE = new Map<string, { value: any[]; expiresAt: number }>();
+const LAST_THROTTLED_WRITE_AT = new Map<string, number>();
+const LAST_EVENT_DEDUPE_BY_MAT = new Map<string, { sig: string; at: number }>();
+
+const WAYCHAMP_STATE_TTL_MS = 3_000;
+const STATIC_SYNC_DOC_TTL_MS = 30_000;
+const MATCH_HISTORY_TTL_MS = 30_000;
+const PING_WRITE_THROTTLE_MS = 60_000;
+const LIST_WRITE_THROTTLE_MS = 15_000;
+
+function getSyncDocTtl(key: string): number {
+  return key === "tkd_waychamp_state" ? WAYCHAMP_STATE_TTL_MS : STATIC_SYNC_DOC_TTL_MS;
+}
+
+function shouldAllowThrottledWrite(bucketKey: string, intervalMs: number): boolean {
+  const now = Date.now();
+  const prev = LAST_THROTTLED_WRITE_AT.get(bucketKey) || 0;
+  if (now - prev < intervalMs) return false;
+  LAST_THROTTLED_WRITE_AT.set(bucketKey, now);
+  return true;
+}
+
+function isDuplicateEventWrite(mat: string, body: any, parsed: ParsedWaychampPayload): boolean {
+  const ev = String(parsed.eventType || parsed.action || "").trim().toUpperCase();
+  // Never skip lifecycle, penalty, round-transition, or winner-bearing events
+  if (
+    parsed.winner ||
+    ev === "START_ROUND" ||
+    ev === "END_ROUND" ||
+    ev === "ROUND_END" ||
+    ev === "ROUND_FINISHED" ||
+    ev === "NEXT_ROUND" ||
+    ev === "START_MATCH" ||
+    ev === "MATCH_FINISHED" ||
+    ev === "MATCH_END" ||
+    ev === "NEW_MATCH_CONFIGURED"
+  ) {
+    return false;
+  }
+  const ts = String(body?.tkStrikeSystemTimestamp ?? body?.roundTimestamp ?? "");
+  const sig = [
+    parsed.boutNumber ?? "",
+    parsed.round ?? "",
+    ev,
+    parsed.blueScore ?? "",
+    parsed.redScore ?? "",
+    parsed.blueGamJeom ?? "",
+    parsed.redGamJeom ?? "",
+    parsed.blueRoundsWon ?? "",
+    parsed.redRoundsWon ?? "",
+    parsed.timer ?? "",
+    ts,
+  ].join("|");
+  const now = Date.now();
+  const prev = LAST_EVENT_DEDUPE_BY_MAT.get(mat);
+  if (prev && prev.sig === sig && (ts !== "" || now - prev.at < 3_000)) {
+    return true;
+  }
+  LAST_EVENT_DEDUPE_BY_MAT.set(mat, { sig, at: now });
+  return false;
+}
+
+async function batchGetSyncDocs(keys: string[], bypassCache = false): Promise<Record<string, any>> {
+  const now = Date.now();
+  const out: Record<string, any> = {};
+  const missingKeys: string[] = [];
+
+  for (const k of keys) {
+    if (!bypassCache) {
+      const cached = SYNC_DOC_CACHE.get(k);
+      if (cached && cached.expiresAt > now) {
+        if (cached.value !== undefined) out[k] = cached.value;
+        continue;
+      }
+    }
+    missingKeys.push(k);
+  }
+
+  if (missingKeys.length === 0) return out;
+
   const { base, keyQuery, docPrefix } = getFirestoreBaseUrl();
-  const documents = keys.map((k) => `${docPrefix}/sync/${k}`);
+  const documents = missingKeys.map((k) => `${docPrefix}/sync/${k}`);
   const resp = await fetch(`${base}:batchGet${keyQuery}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -287,13 +368,22 @@ async function batchGetSyncDocs(keys: string[]): Promise<Record<string, any>> {
     throw new Error(`Firestore batchGet failed (${resp.status})`);
   }
   const rows: any[] = await resp.json();
-  const out: Record<string, any> = {};
+  const foundKeys = new Set<string>();
+  const fetchedAt = Date.now();
   for (const row of rows) {
     if (!row?.found?.name) continue;
     const parts = String(row.found.name).split("/");
     const docKey = parts[parts.length - 1];
     const decoded = decodeDocFields(row.found);
-    out[docKey] = decoded && "value" in decoded ? decoded.value : decoded;
+    const val = decoded && "value" in decoded ? decoded.value : decoded;
+    out[docKey] = val;
+    foundKeys.add(docKey);
+    SYNC_DOC_CACHE.set(docKey, { value: val, expiresAt: fetchedAt + getSyncDocTtl(docKey) });
+  }
+  for (const k of missingKeys) {
+    if (!foundKeys.has(k)) {
+      SYNC_DOC_CACHE.set(k, { value: undefined, expiresAt: fetchedAt + getSyncDocTtl(k) });
+    }
   }
   return out;
 }
@@ -326,9 +416,15 @@ async function saveWaychampState(state: WaychampPersistedState): Promise<void> {
   if (!resp.ok) {
     throw new Error(`Firestore saveWaychampState failed (${resp.status})`);
   }
+  SYNC_DOC_CACHE.set("tkd_waychamp_state", { value: sanitized, expiresAt: Date.now() + WAYCHAMP_STATE_TTL_MS });
 }
 
 async function fetchMatchHistoryForEvent(eventId: string | null): Promise<any[]> {
+  const cacheKey = eventId || "__ALL__";
+  const cached = MATCH_HISTORY_CACHE.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.value;
+  }
   const { base, keyQuery } = getFirestoreBaseUrl();
   const structuredQuery: any = {
     from: [{ collectionId: "matchHistory" }],
@@ -356,6 +452,7 @@ async function fetchMatchHistoryForEvent(eventId: string | null): Promise<any[]>
     const fields = decodeDocFields(r.document);
     if (fields) items.push(fields);
   }
+  MATCH_HISTORY_CACHE.set(cacheKey, { value: items, expiresAt: Date.now() + MATCH_HISTORY_TTL_MS });
   return items;
 }
 
@@ -1259,7 +1356,12 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       }
 
       if (pathname === "/api/waychamp/toggle" && method === "POST") {
-        if (body?.enabled !== undefined) wc.enabled = Boolean(body.enabled);
+        if (body?.enabled !== undefined) {
+          wc.enabled = Boolean(body.enabled);
+          if (wc.enabled && body?.autoApplyWinner === undefined) {
+            wc.autoApplyWinner = true;
+          }
+        }
         if (body?.autoApplyWinner !== undefined) wc.autoApplyWinner = Boolean(body.autoApplyWinner);
         await saveWaychampState(wc);
         return sendJson(res, 200, {
@@ -1315,15 +1417,33 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       }
     }
 
-    const docs = await batchGetSyncDocs([
-      "tkd_waychamp_state",
-      "tkd_rings",
-      "tkd_bout_queue",
-      "tkd_events_v3",
-      "tkd_current_event_v3",
-      "tkd_display_event_name",
-      "tkd_visible_rings_count",
-    ]);
+    const isHighFreqPing =
+      /^\/api\/waychamp\/ovr(?:\/venue-management)?\/ping$/i.test(pathname) ||
+      /^\/api\/waychamp\/match-action(?:\/[^/]+)?\/events-listener(?:\/ping)?$/i.test(pathname) ||
+      /^\/events-listener(?:\/[^/]+)?\/ping$/i.test(pathname) ||
+      /^\/ring\/[^/]+\/events-listener(?:\/ping)?$/i.test(pathname) ||
+      /^(?:\/api\/waychamp\/poomsae)?(?:\/venue-management)+(?:\/ping)?$/i.test(pathname) ||
+      /^\/api\/waychamp\/poomsae(?:\/ping)?$/i.test(pathname);
+    const isFastEventWrite =
+      pathname === "/api/waychamp/match-action" ||
+      pathname === "/api/waychamp/result" ||
+      /^\/api\/waychamp\/match-action(?:\/[^/]+)?\/events-listener\/.+$/i.test(pathname) ||
+      /^\/events-listener\/.+$/i.test(pathname) ||
+      /^\/ring\/[^/]+\/events-listener\/.+$/i.test(pathname);
+
+    const docs = isHighFreqPing
+      ? await batchGetSyncDocs(["tkd_waychamp_state"])
+      : isFastEventWrite
+        ? await batchGetSyncDocs(["tkd_waychamp_state", "tkd_rings"])
+        : await batchGetSyncDocs([
+            "tkd_waychamp_state",
+            "tkd_rings",
+            "tkd_bout_queue",
+            "tkd_events_v3",
+            "tkd_current_event_v3",
+            "tkd_display_event_name",
+            "tkd_visible_rings_count",
+          ]);
     const { wc, rings, boutQueue, currentEventId, eventName, eventDate } = loadContextFromDocs(docs);
 
     // Public health/discovery
@@ -1371,18 +1491,20 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         });
       }
       const nowIso = new Date().toISOString();
-      wc.incomingLogs.unshift({
-        id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-        timestamp: nowIso,
-        endpoint: "ovr",
-        method,
-        path: originalUrl,
-        query,
-        mat: "OVR",
-        body: {},
-        summary: "OVR Venue Mgmt PING → Available (200)",
-      });
-      await saveWaychampState(wc);
+      if (shouldAllowThrottledWrite("ping_ovr_venue", PING_WRITE_THROTTLE_MS)) {
+        wc.incomingLogs.unshift({
+          id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          timestamp: nowIso,
+          endpoint: "ovr",
+          method,
+          path: originalUrl,
+          query,
+          mat: "OVR",
+          body: {},
+          summary: "OVR Venue Mgmt PING → Available (200)",
+        });
+        await saveWaychampState(wc);
+      }
       return sendJson(res, 200, {
         status: "Available",
         available: true,
@@ -1426,18 +1548,20 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
           )
         );
         const nowIso = new Date().toISOString();
-        wc.incomingLogs.unshift({
-          id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-          timestamp: nowIso,
-          endpoint: "ovr",
-          method,
-          path: originalUrl,
-          query,
-          mat,
-          body: {},
-          summary: `OVR List Mat ${mat} (Ring ${ringNumber}, raw "${rawVenueMat}") → ${configs.length} matches`,
-        });
-        await saveWaychampState(wc);
+        if (shouldAllowThrottledWrite(`ovr_list_${mat}`, LIST_WRITE_THROTTLE_MS)) {
+          wc.incomingLogs.unshift({
+            id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            timestamp: nowIso,
+            endpoint: "ovr",
+            method,
+            path: originalUrl,
+            query,
+            mat,
+            body: {},
+            summary: `OVR List Mat ${mat} (Ring ${ringNumber}, raw "${rawVenueMat}") → ${configs.length} matches`,
+          });
+          await saveWaychampState(wc);
+        }
         return sendJson(res, 200, configs);
       }
 
@@ -1596,18 +1720,20 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         }
       }
 
-      wc.incomingLogs.unshift({
-        id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-        timestamp: nowIso,
-        endpoint: "schedule",
-        method,
-        path: originalUrl,
-        query,
-        mat: explicitMat ? mat : "ALL",
-        body: {},
-        summary: `Schedule GET (${explicitMat ? `Mat ${mat}` : "All Mats"}, ${statusFilter}) → ${bouts.length} bouts`,
-      });
-      await saveWaychampState(wc);
+      if (shouldAllowThrottledWrite(`schedule_${explicitMat ? mat : "ALL"}`, LIST_WRITE_THROTTLE_MS)) {
+        wc.incomingLogs.unshift({
+          id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          timestamp: nowIso,
+          endpoint: "schedule",
+          method,
+          path: originalUrl,
+          query,
+          mat: explicitMat ? mat : "ALL",
+          body: {},
+          summary: `Schedule GET (${explicitMat ? `Mat ${mat}` : "All Mats"}, ${statusFilter}) → ${bouts.length} bouts`,
+        });
+        await saveWaychampState(wc);
+      }
 
       return sendJson(res, 200, {
         status: "ok",
@@ -1639,18 +1765,20 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       if (rest === "" || rest === "ping") {
         const nowIso = new Date().toISOString();
         const { mat, ringNumber } = extractMatWithFallback(pathMat, query, body, rings, boutQueue);
-        wc.incomingLogs.unshift({
-          id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-          timestamp: nowIso,
-          endpoint: "events-listener",
-          method,
-          path: originalUrl,
-          query,
-          mat,
-          body: clampRawPayload(body),
-          summary: `HTTP Match Action Events Listener PING (Mat ${mat} / Ring ${ringNumber}) → Available (200)`,
-        });
-        await saveWaychampState(wc);
+        if (shouldAllowThrottledWrite(`ping_ma_listener_${mat}`, PING_WRITE_THROTTLE_MS)) {
+          wc.incomingLogs.unshift({
+            id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            timestamp: nowIso,
+            endpoint: "events-listener",
+            method,
+            path: originalUrl,
+            query,
+            mat,
+            body: clampRawPayload(body),
+            summary: `HTTP Match Action Events Listener PING (Mat ${mat} / Ring ${ringNumber}) → Available (200)`,
+          });
+          await saveWaychampState(wc);
+        }
         return sendJson(res, 200, {
           status: "Available",
           available: true,
@@ -1666,21 +1794,26 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         rest === "new-match-configured"
           ? "NEW_MATCH_CONFIGURED"
           : (parsed.eventType || parsed.action || rest || "MATCH_EVENT");
-      const { nowIso, resolvedBout } = applyIncomingUpdateToState(
-        wc,
-        rings,
-        method,
-        originalUrl,
-        query,
-        body,
-        "events-listener",
-        mat,
-        ringNumber,
-        { ...parsed, action: actionLabel, eventType: rest === "new-match-configured" ? "NEW_MATCH_CONFIGURED" : parsed.eventType },
-        eventName,
-        eventDate
-      );
-      await saveWaychampState(wc);
+      const skipWrite = rest !== "new-match-configured" && isDuplicateEventWrite(mat, body, { ...parsed, action: actionLabel });
+      const { nowIso, resolvedBout } = skipWrite
+        ? { nowIso: new Date().toISOString(), resolvedBout: parsed.boutNumber || wc.liveMatStatus[mat]?.boutNumber }
+        : applyIncomingUpdateToState(
+            wc,
+            rings,
+            method,
+            originalUrl,
+            query,
+            body,
+            "events-listener",
+            mat,
+            ringNumber,
+            { ...parsed, action: actionLabel, eventType: rest === "new-match-configured" ? "NEW_MATCH_CONFIGURED" : parsed.eventType },
+            eventName,
+            eventDate
+          );
+      if (!skipWrite) {
+        await saveWaychampState(wc);
+      }
       return sendJson(res, 200, {
         status: "ok",
         received: true,
@@ -1705,10 +1838,15 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       }
       const { mat, ringNumber } = extractMat(undefined, query, body);
       const parsed = parseWaychampPayload(body, query);
-      const { nowIso, resolvedBout } = applyIncomingUpdateToState(
-        wc, rings, method, originalUrl, query, body, "match-action", mat, ringNumber, parsed, eventName, eventDate
-      );
-      await saveWaychampState(wc);
+      const skipWrite = isDuplicateEventWrite(mat, body, parsed);
+      const { nowIso, resolvedBout } = skipWrite
+        ? { nowIso: new Date().toISOString(), resolvedBout: parsed.boutNumber || wc.liveMatStatus[mat]?.boutNumber }
+        : applyIncomingUpdateToState(
+            wc, rings, method, originalUrl, query, body, "match-action", mat, ringNumber, parsed, eventName, eventDate
+          );
+      if (!skipWrite) {
+        await saveWaychampState(wc);
+      }
       return sendJson(res, 200, {
         status: "ok",
         received: true,
@@ -1798,18 +1936,20 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       if (rest === "" || rest === "ping") {
         const nowIso = new Date().toISOString();
         const { mat, ringNumber } = extractMatWithFallback(pathMat, query, body, rings, boutQueue);
-        wc.incomingLogs.unshift({
-          id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-          timestamp: nowIso,
-          endpoint: "events-listener",
-          method,
-          path: originalUrl,
-          query,
-          mat,
-          body: clampRawPayload(body),
-          summary: `Events Listener ${rest === "ping" ? "PING" : "CONNECT"} (Mat ${mat} / Ring ${ringNumber}) → Available (200)`,
-        });
-        await saveWaychampState(wc);
+        if (shouldAllowThrottledWrite(`ping_listener_${mat}`, PING_WRITE_THROTTLE_MS)) {
+          wc.incomingLogs.unshift({
+            id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            timestamp: nowIso,
+            endpoint: "events-listener",
+            method,
+            path: originalUrl,
+            query,
+            mat,
+            body: clampRawPayload(body),
+            summary: `Events Listener ${rest === "ping" ? "PING" : "CONNECT"} (Mat ${mat} / Ring ${ringNumber}) → Available (200)`,
+          });
+          await saveWaychampState(wc);
+        }
         return sendJson(res, 200, {
           status: "Available",
           available: true,
@@ -1853,21 +1993,26 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       // new-match-event or any other event subpath sent by Waychamp
       const parsed = parseWaychampPayload(body, query);
       const { mat, ringNumber } = extractMatWithFallback(pathMat, query, body, rings, boutQueue, parsed.boutNumber);
-      const { nowIso, resolvedBout } = applyIncomingUpdateToState(
-        wc,
-        rings,
-        method,
-        originalUrl,
-        query,
-        body,
-        "events-listener",
-        mat,
-        ringNumber,
-        { ...parsed, action: parsed.eventType || parsed.action || rest || "MATCH_EVENT" },
-        eventName,
-        eventDate
-      );
-      await saveWaychampState(wc);
+      const skipWrite = isDuplicateEventWrite(mat, body, parsed);
+      const { nowIso, resolvedBout } = skipWrite
+        ? { nowIso: new Date().toISOString(), resolvedBout: parsed.boutNumber || wc.liveMatStatus[mat]?.boutNumber }
+        : applyIncomingUpdateToState(
+            wc,
+            rings,
+            method,
+            originalUrl,
+            query,
+            body,
+            "events-listener",
+            mat,
+            ringNumber,
+            { ...parsed, action: parsed.eventType || parsed.action || rest || "MATCH_EVENT" },
+            eventName,
+            eventDate
+          );
+      if (!skipWrite) {
+        await saveWaychampState(wc);
+      }
       return sendJson(res, 200, {
         status: "ok",
         received: true,
@@ -1904,18 +2049,20 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       // Ping health check
       if (rest === "" || rest.toLowerCase() === "ping") {
         const nowIso = new Date().toISOString();
-        wc.incomingLogs.unshift({
-          id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-          timestamp: nowIso,
-          endpoint: "poomsae",
-          method,
-          path: originalUrl,
-          query,
-          mat: "POOMSAE",
-          body: {},
-          summary: "Poomsae V1.3 PING → Available (200)",
-        });
-        await saveWaychampState(wc);
+        if (shouldAllowThrottledWrite("ping_poomsae", PING_WRITE_THROTTLE_MS)) {
+          wc.incomingLogs.unshift({
+            id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            timestamp: nowIso,
+            endpoint: "poomsae",
+            method,
+            path: originalUrl,
+            query,
+            mat: "POOMSAE",
+            body: {},
+            summary: "Poomsae V1.3 PING → Available (200)",
+          });
+          await saveWaychampState(wc);
+        }
         return sendJson(res, 200, {
           status: "Available",
           available: true,

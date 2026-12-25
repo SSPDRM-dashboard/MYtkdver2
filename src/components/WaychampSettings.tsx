@@ -450,6 +450,25 @@ export const WaychampSettings: React.FC<WaychampSettingsProps> = ({
             </button>
           )}
 
+          {isEnabled && (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={autoApplyWinner}
+              onClick={() => onToggleAutoApply(!autoApplyWinner)}
+              className={cn(
+                'px-3.5 py-2 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-2 border transition-colors cursor-pointer shrink-0',
+                autoApplyWinner
+                  ? 'bg-blue-600 border-blue-600 text-white hover:bg-blue-700'
+                  : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100'
+              )}
+              title="Automatically apply incoming Kyorugi match winners from Waychamp"
+            >
+              <Trophy size={13} />
+              <span>{autoApplyWinner ? 'Auto-Apply Winner: ON' : 'Auto-Apply Winner: OFF'}</span>
+            </button>
+          )}
+
           <button
             type="button"
             role="switch"
@@ -732,32 +751,6 @@ export const WaychampSettings: React.FC<WaychampSettingsProps> = ({
       {/* Live Controls & Monitoring (Shown when API is ON) */}
       {isEnabled && (
         <>
-          {/* Auto-Apply Winner Toggle */}
-          <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div>
-              <h4 className="text-xs font-black uppercase tracking-wider text-slate-800">
-                Winner Result Handling
-              </h4>
-              <p className="text-[11px] text-slate-500 mt-0.5">
-                When Waychamp sends a match winner, either queue it below for 1-click confirmation or auto-advance the bracket immediately.
-              </p>
-            </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={autoApplyWinner}
-              onClick={() => onToggleAutoApply(!autoApplyWinner)}
-              className={cn(
-                'px-3.5 py-2 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-2 border transition-colors cursor-pointer shrink-0',
-                autoApplyWinner
-                  ? 'bg-blue-600 border-blue-600 text-white'
-                  : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100'
-              )}
-            >
-              <span>{autoApplyWinner ? 'Auto-Apply Winner: ON' : 'Manual Review: ON'}</span>
-            </button>
-          </div>
-
           {/* Pending Results from Waychamp */}
           {pendingResults.length > 0 && (
             <div className="rounded-2xl border-2 border-amber-300 bg-amber-50/70 p-4 space-y-3">

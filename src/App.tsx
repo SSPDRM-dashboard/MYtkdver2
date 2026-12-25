@@ -56,7 +56,7 @@ import { QRCodeSVG } from 'qrcode.react';
 import { MatchData, RingStatus, EventData, BoutMapping, MatchHistoryItem, AdminBoutOverride, RingWinnerBroadcast, RingTimerState, RingPoomsaeSelection, PoomsaeJudgeScore, RingPoomsaeScoringTarget, PoomsaeSideScoreSummary, PoomsaeJudgeBreakdownItem, PoomsaeJudgePresence } from './types';
 import { PoomsaeScreenView } from './components/PoomsaeScreenView';
 import { JudgeScoringView } from './components/JudgeScoringView';
-import { WaychampSettings, WaychampStatusResponse, WaychampPendingResult, WaychampPoomsaePendingResult } from './components/WaychampSettings';
+import { WaychampSettings, WaychampStatusResponse, WaychampPendingResult, WaychampPoomsaePendingResult, WaychampMatStatus } from './components/WaychampSettings';
 import { buildPoomsaeJudgeScoreDocId, calculatePoomsaePanelScore, clampAccuracy, clampPresentation, formatPoomsaeScore, round2 } from './lib/poomsaeScoring';
 import { speakTaekwondoCommand, stopTaekwondoVoice, TaekwondoVoicePhase } from './lib/taekwondoVoice';
 import { TASheet } from './components/TASheet';
@@ -1842,9 +1842,11 @@ export default function App() {
   });
   const [waychampAutoApply, setWaychampAutoApply] = useState<boolean>(() => {
     try {
-      return localStorage.getItem('tkd_waychamp_auto_apply') === 'true';
+      const saved = localStorage.getItem('tkd_waychamp_auto_apply');
+      if (saved === null) return true;
+      return saved === 'true';
     } catch {
-      return false;
+      return true;
     }
   });
   const [waychampStatusData, setWaychampStatusData] = useState<WaychampStatusResponse | null>(null);
@@ -5233,14 +5235,21 @@ export default function App() {
 
   const handleToggleWaychampEnabled = async (next: boolean) => {
     setWaychampEnabled(next);
+    const nextAutoApply = next ? true : waychampAutoApply;
+    if (next) {
+      setWaychampAutoApply(true);
+    }
     try {
       localStorage.setItem('tkd_waychamp_enabled', String(next));
+      if (next) {
+        localStorage.setItem('tkd_waychamp_auto_apply', 'true');
+      }
     } catch {}
     try {
       await fetch('/api/waychamp/toggle', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: next, autoApplyWinner: waychampAutoApply }),
+        body: JSON.stringify({ enabled: next, autoApplyWinner: nextAutoApply }),
       });
       if (next) {
         await syncWaychampRingsToServer(true);
@@ -5362,6 +5371,18 @@ export default function App() {
 
   handlePointsUpdateAppRef.current = handlePointsUpdateApp;
   executeWinnerSelectRef.current = executeWinnerSelect;
+
+  const getWaychampMatStatusForRing = (ringNumber: number, currentBout?: MatchData | null): WaychampMatStatus | null => {
+    if (!waychampEnabled || !waychampStatusData?.liveMatStatus || !currentBout?.bout) return null;
+    const entries = Object.values(waychampStatusData.liveMatStatus) as WaychampMatStatus[];
+    const match = entries.find(
+      (m) =>
+        Number(m.ringNumber) === Number(ringNumber) &&
+        m.boutNumber &&
+        isBoutMatch(currentBout.bout, m.boutNumber)
+    );
+    return match || null;
+  };
 
   // Poll incoming Waychamp traffic every 10s while ON & tab is visible (uses refs to avoid stale closures & quota drain)
   useEffect(() => {
@@ -7032,6 +7053,7 @@ export default function App() {
                         onClearPoomsaeScores={(opts) => handleClearRingPoomsaeScores(selectedRingObj.ringNumber, opts)}
                         onSubmitPoomsaeScore={handleSubmitPoomsaeJudgeScore}
                         onUpdatePoomsaeScore={handleSubmitPoomsaeJudgeScore}
+                        waychampMatStatus={getWaychampMatStatusForRing(selectedRingObj.ringNumber, selectedRingObj.currentBout)}
                       />
                     </div>
                   </div>
@@ -7541,6 +7563,7 @@ export default function App() {
                       onClearPoomsaeScores={(opts) => handleClearRingPoomsaeScores(ring.ringNumber, opts)}
                       onSubmitPoomsaeScore={handleSubmitPoomsaeJudgeScore}
                       onUpdatePoomsaeScore={handleSubmitPoomsaeJudgeScore}
+                      waychampMatStatus={getWaychampMatStatusForRing(ring.ringNumber, ring.currentBout)}
                     />
                   ))
                 ) : (
@@ -7591,6 +7614,7 @@ export default function App() {
                           onClearPoomsaeScores={(opts) => handleClearRingPoomsaeScores(ring.ringNumber, opts)}
                           onSubmitPoomsaeScore={handleSubmitPoomsaeJudgeScore}
                           onUpdatePoomsaeScore={handleSubmitPoomsaeJudgeScore}
+                          waychampMatStatus={getWaychampMatStatusForRing(ring.ringNumber, ring.currentBout)}
                         />
                       ))}
                     </div>
@@ -10112,6 +10136,7 @@ interface RingCardProps {
   onClearPoomsaeScores?: (options?: { side?: 'blue' | 'red'; poomsaeNo?: 1 | 2 }) => void;
   onSubmitPoomsaeScore?: (score: PoomsaeJudgeScore) => Promise<void> | void;
   onUpdatePoomsaeScore?: (score: PoomsaeJudgeScore) => void;
+  waychampMatStatus?: WaychampMatStatus | null;
 }
 
 interface EditResultModalProps {
@@ -10795,7 +10820,7 @@ function AddRingModal({ onClose, onAdd, existingRings, namingMode }: AddRingModa
   );
 }
 
-function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdate, onPointsUpdate, onUpdateTotalBouts, onStart, onDelete, onWinnerSelect, currentEventId, onForceSync, isAutoPull, onToggleAutoPull, user, boutNumberingMode = 'alphanumeric', layout = 'winner', showInspectionPopupSetting = true, onReturnToQueue, onResumeSuspended, onRemoveSuspended, onSuspendCurrentBout, transfers = [], activeNameFontScale, activeClubFontScale, getStageForBout, timerState, defaultTimerSeconds = 90, onStartTimer, onStopTimer, onResetTimer, controllerMode = 'kyorugi', onChangeControllerMode, poomsaeSelection, onChangePoomsaeSelection, defaultPoomsaeJudgeCount = 5, defaultPoomsaeCount = 2, defaultPoomsaeRevealMode = 'one_by_one', poomsaeScoringTarget, poomsaeJudgeScores = [], poomsaeJudgePresence = {}, onUpdatePoomsaeTarget, onClearPoomsaeScores, onSubmitPoomsaeScore }: RingCardProps & { currentEventId?: string | null, onForceSync?: (data: MatchData) => void }) {
+function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdate, onPointsUpdate, onUpdateTotalBouts, onStart, onDelete, onWinnerSelect, currentEventId, onForceSync, isAutoPull, onToggleAutoPull, user, boutNumberingMode = 'alphanumeric', layout = 'winner', showInspectionPopupSetting = true, onReturnToQueue, onResumeSuspended, onRemoveSuspended, onSuspendCurrentBout, transfers = [], activeNameFontScale, activeClubFontScale, getStageForBout, timerState, defaultTimerSeconds = 90, onStartTimer, onStopTimer, onResetTimer, controllerMode = 'kyorugi', onChangeControllerMode, poomsaeSelection, onChangePoomsaeSelection, defaultPoomsaeJudgeCount = 5, defaultPoomsaeCount = 2, defaultPoomsaeRevealMode = 'one_by_one', poomsaeScoringTarget, poomsaeJudgeScores = [], poomsaeJudgePresence = {}, onUpdatePoomsaeTarget, onClearPoomsaeScores, onSubmitPoomsaeScore, waychampMatStatus }: RingCardProps & { currentEventId?: string | null, onForceSync?: (data: MatchData) => void }) {
   const ringPoomsaeCount: 1 | 2 = poomsaeScoringTarget?.poomsaeCount || defaultPoomsaeCount || 2;
   const [syncedNameScale] = useSyncedState<number>('tkd_active_name_font_scale', 100);
   const [syncedClubScale] = useSyncedState<number>('tkd_active_club_font_scale', 100);
@@ -12459,6 +12484,72 @@ function RingCard({ ring, namingMode, categories, clubs, queueCount = 0, onUpdat
                   ) : (
                     (layout === 'point' && controllerMode !== 'poomsae') ? (
                       <>
+                        {waychampMatStatus && (waychampMatStatus.timer !== undefined && waychampMatStatus.timer !== '') && (() => {
+                          const rawTimer = String(waychampMatStatus.timer).trim();
+                          const matchMmSs = rawTimer.match(/^(\d+):(\d+)/);
+                          const baseSeconds = matchMmSs
+                            ? parseInt(matchMmSs[1], 10) * 60 + parseInt(matchMmSs[2], 10)
+                            : /^\d+(?:\.\d+)?$/.test(rawTimer)
+                              ? Math.max(0, Math.floor(parseFloat(rawTimer)))
+                              : null;
+                          const evUpper = String(waychampMatStatus.eventType || waychampMatStatus.lastAction || '').toUpperCase();
+                          const isClockRunning =
+                            evUpper === 'START_ROUND' ||
+                            evUpper === 'START_MATCH' ||
+                            evUpper === 'RESUME' ||
+                            evUpper === 'BLUE_BODY_POINT' ||
+                            evUpper === 'RED_BODY_POINT' ||
+                            evUpper === 'BLUE_HEAD_POINT' ||
+                            evUpper === 'RED_HEAD_POINT' ||
+                            evUpper === 'BLUE_BODY_TECH_POINT' ||
+                            evUpper === 'RED_BODY_TECH_POINT' ||
+                            evUpper === 'BLUE_HEAD_TECH_POINT' ||
+                            evUpper === 'RED_HEAD_TECH_POINT' ||
+                            evUpper === 'BLUE_PUNCH_POINT' ||
+                            evUpper === 'RED_PUNCH_POINT';
+                          const elapsedSinceSeen =
+                            isClockRunning && waychampMatStatus.lastSeenAt
+                              ? Math.max(0, Math.floor((now.getTime() - Date.parse(waychampMatStatus.lastSeenAt)) / 1000))
+                              : 0;
+                          const displaySeconds = baseSeconds !== null ? Math.max(0, baseSeconds - Math.min(elapsedSinceSeen, 15)) : null;
+                          const displayClock =
+                            displaySeconds !== null
+                              ? `${Math.floor(displaySeconds / 60)}:${String(displaySeconds % 60).padStart(2, '0')}`
+                              : rawTimer;
+                          const statusBadge =
+                            evUpper === 'MATCH_FINISHED'
+                              ? 'FINISHED'
+                              : evUpper === 'END_ROUND'
+                                ? 'END ROUND'
+                                : evUpper === 'TIMEOUT' || evUpper === 'PAUSE'
+                                  ? 'PAUSED'
+                                  : isClockRunning
+                                    ? 'RUNNING'
+                                    : evUpper || 'SYNCED';
+                          return (
+                            <div className="mb-4 flex items-center justify-between gap-3 px-4 py-2 rounded-xl bg-slate-900 text-white border border-slate-700">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <Clock size={14} className={isClockRunning ? "text-emerald-400 animate-pulse" : "text-amber-400"} />
+                                <span className="text-[10px] font-black uppercase tracking-widest text-slate-300">
+                                  Round {waychampMatStatus.round ?? 1}
+                                </span>
+                                <span className={cn(
+                                  "px-1.5 py-0.5 rounded text-[9px] font-black uppercase tracking-wider",
+                                  isClockRunning
+                                    ? "bg-emerald-500/20 text-emerald-300"
+                                    : evUpper === 'MATCH_FINISHED'
+                                      ? "bg-blue-500/20 text-blue-300"
+                                      : "bg-amber-500/20 text-amber-300"
+                                )}>
+                                  {statusBadge}
+                                </span>
+                              </div>
+                              <span className="font-mono text-2xl font-black tabular-nums tracking-tight text-white">
+                                {displayClock}
+                              </span>
+                            </div>
+                          );
+                        })()}
                         <p className="text-center text-[10px] font-black text-slate-400 uppercase tracking-widest mb-3">Round Points & Winners</p>
                         <div className="grid grid-cols-4 gap-x-12 gap-y-6 mb-4 items-center">
                           <div className="flex items-center justify-center font-bold text-slate-400"></div>

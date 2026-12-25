@@ -279,7 +279,7 @@ async function startServer() {
     pendingPoomsaeResults: any[];
   } = {
     enabled: false,
-    autoApplyWinner: false,
+    autoApplyWinner: true,
     eventName: "",
     eventDate: "",
     rings: [],
@@ -1036,6 +1036,9 @@ async function startServer() {
     const { enabled, autoApplyWinner } = req.body || {};
     if (enabled !== undefined) {
       waychampState.enabled = Boolean(enabled);
+      if (waychampState.enabled && autoApplyWinner === undefined) {
+        waychampState.autoApplyWinner = true;
+      }
     }
     if (autoApplyWinner !== undefined) {
       waychampState.autoApplyWinner = Boolean(autoApplyWinner);
