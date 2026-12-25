@@ -1833,13 +1833,7 @@ export default function App() {
   const [isQuotaExceeded, setIsQuotaExceeded] = useState(false);
   const [showRebootModal, setShowRebootModal] = useState(false);
   const [backupToLoad, setBackupToLoad] = useState<{ mappings: BoutMapping[]; matches: MatchData[] } | null>(null);
-  const [waychampEnabled, setWaychampEnabled] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem('tkd_waychamp_enabled') === 'true';
-    } catch {
-      return false;
-    }
-  });
+  const [waychampEnabled, setWaychampEnabled] = useState<boolean>(false);
   const [waychampAutoApply, setWaychampAutoApply] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem('tkd_waychamp_auto_apply');
@@ -5365,30 +5359,8 @@ export default function App() {
     await fetchWaychampStatus();
   };
 
-  // Hydrate Waychamp enabled/auto-apply settings from server (Firestore on Vercel) on mount for admins
-  useEffect(() => {
-    if (user?.role !== 'admin') return;
-    fetch('/api/waychamp/status')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((json: WaychampStatusResponse | null) => {
-        if (!json) return;
-        setWaychampStatusData(json);
-        if (typeof json.enabled === 'boolean') {
-          setWaychampEnabled(json.enabled);
-          try {
-            localStorage.setItem('tkd_waychamp_enabled', String(json.enabled));
-          } catch {}
-        }
-        if (typeof json.autoApplyWinner === 'boolean') {
-          setWaychampAutoApply(json.autoApplyWinner);
-          try {
-            localStorage.setItem('tkd_waychamp_auto_apply', String(json.autoApplyWinner));
-          } catch {}
-        }
-      })
-      .catch(() => {});
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user?.role]);
+  // Keep Waychamp API OFF by default on load until admin explicitly turns it ON
+  // (avoids auto-enabling API and avoids unnecessary Firestore reads on startup).
 
   // Keep server Waychamp OVR/Schedule updated across all tabs whenever rings/queue/history change
   useEffect(() => {
