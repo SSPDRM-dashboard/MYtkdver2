@@ -5358,23 +5358,68 @@ export default function App() {
       }
 
       // Auto-apply incoming winners if Admin enabled Auto-Apply
-      if (json.enabled && waychampAutoApplyRef.current && Array.isArray(json.pendingResults) && json.pendingResults.length > 0) {
+      if (json.enabled && waychampAutoApplyRef.current) {
         const latestRings = ringsRef.current;
-        const ackedIds: string[] = [];
-        for (const pending of json.pendingResults) {
-          if (pending.winner === 'tie') continue;
-          if (processedWaychampResultIdsRef.current.has(pending.id)) continue;
-          const targetRing = latestRings.find(
-            r => !r.isDeleted && Number(r.ringNumber) === Number(pending.ringNumber) && r.currentBout && isBoutMatch(r.currentBout.bout, pending.boutNumber)
+        const activeEvtId = currentEventIdRef.current;
+        const matchesActiveEvt = (b?: MatchData | null) =>
+          Boolean(b && (!b.eventId || !activeEvtId || b.eventId === activeEvtId));
+        const findRingForWinner = (ringNumber: number, boutNumber: string, seenAt?: string) => {
+          let targetRing = latestRings.find(
+            r => !r.isDeleted && Number(r.ringNumber) === Number(ringNumber) && r.currentBout && matchesActiveEvt(r.currentBout) && isBoutMatch(r.currentBout.bout, boutNumber)
           );
-          if (targetRing?.currentBout) {
-            processedWaychampResultIdsRef.current.add(pending.id);
-            ackedIds.push(pending.id);
+          if (!targetRing) {
+            const seenMs = seenAt ? Date.parse(seenAt) : 0;
+            const isRecent = seenMs > 0 && Date.now() - seenMs < 15 * 60 * 1000;
+            if (isRecent) {
+              targetRing = latestRings.find(
+                r => !r.isDeleted && r.currentBout && matchesActiveEvt(r.currentBout) && isBoutMatch(r.currentBout.bout, boutNumber)
+              );
+            }
+          }
+          return targetRing;
+        };
+
+        const ackedIds: string[] = [];
+        const appliedBouts = new Set<string>();
+        if (Array.isArray(json.pendingResults) && json.pendingResults.length > 0) {
+          for (const pending of json.pendingResults) {
+            if (pending.winner === 'tie') continue;
+            if (processedWaychampResultIdsRef.current.has(pending.id)) continue;
+            const targetRing = findRingForWinner(pending.ringNumber, pending.boutNumber, pending.receivedAt);
+            if (targetRing?.currentBout) {
+              processedWaychampResultIdsRef.current.add(pending.id);
+              ackedIds.push(pending.id);
+              appliedBouts.add(`${targetRing.ringNumber}_${String(targetRing.currentBout.bout).trim().toUpperCase()}`);
+              await executeWinnerSelectRef.current(
+                targetRing.ringNumber,
+                targetRing.currentBout.bout,
+                pending.winner === 'red' ? 'Red' : 'Blue',
+                pending.winType || 'PTF'
+              );
+            }
+          }
+        }
+        // Fallback: if liveMatStatus holds a fresh winner whose pendingResult was trimmed or missed
+        if (json.liveMatStatus) {
+          for (const matStat of Object.values(json.liveMatStatus)) {
+            if (!matStat.boutNumber || (matStat.winner !== 'blue' && matStat.winner !== 'red')) continue;
+            const matKeyUpper = String(matStat.mat || '').trim().toUpperCase();
+            if (matKeyUpper === 'POOMSAE' || matKeyUpper === 'VENUE-MANAGEMENT' || matKeyUpper === 'OVR') continue;
+            const seenMs = matStat.lastSeenAt ? Date.parse(matStat.lastSeenAt) : 0;
+            if (!seenMs || Date.now() - seenMs > 15 * 60 * 1000) continue;
+            const liveWinKey = `live_win_${matKeyUpper}_${String(matStat.boutNumber).trim().toUpperCase()}_${matStat.winner}`;
+            if (processedWaychampResultIdsRef.current.has(liveWinKey)) continue;
+            const targetRing = findRingForWinner(matStat.ringNumber, matStat.boutNumber, matStat.lastSeenAt);
+            if (!targetRing?.currentBout) continue;
+            const boutSig = `${targetRing.ringNumber}_${String(targetRing.currentBout.bout).trim().toUpperCase()}`;
+            if (appliedBouts.has(boutSig)) continue;
+            processedWaychampResultIdsRef.current.add(liveWinKey);
+            appliedBouts.add(boutSig);
             await executeWinnerSelectRef.current(
               targetRing.ringNumber,
               targetRing.currentBout.bout,
-              pending.winner === 'red' ? 'Red' : 'Blue',
-              pending.winType || 'PTF'
+              matStat.winner === 'red' ? 'Red' : 'Blue',
+              matStat.winType || 'PTF'
             );
           }
         }

@@ -347,6 +347,8 @@ function isDuplicateEventWrite(mat: string, body: any, parsed: ParsedWaychampPay
     ev === "MATCH_FINISHED" ||
     ev === "MATCH_END" ||
     ev === "END_MATCH" ||
+    ev === "MATCH_RESULT" ||
+    ev === "OVR_MATCH_RESULT" ||
     ev === "NEW_MATCH_CONFIGURED" ||
     ev === "MATCH_CONFIGURED" ||
     ev === "RESET_MATCH"
@@ -846,16 +848,40 @@ function parseOptionalNumber(val: any): number | undefined {
   return Number.isFinite(num) ? num : undefined;
 }
 
-function parseWaychampPayload(body: any, query: Record<string, string>): ParsedWaychampPayload {
+function parseWaychampPayload(body: any, query: Record<string, string>, isMatchResult = false): ParsedWaychampPayload {
   const src = body && typeof body === "object" && Object.keys(body).length > 0 ? body : query;
   if (!src || typeof src !== "object") return { action: "update" };
 
-  const blueScoreRaw = src.bluePoints ?? src.blueScore ?? src.chungScore ?? src.blue_score ?? src.scoreBlue ?? src.blue?.score;
-  const redScoreRaw = src.redPoints ?? src.redScore ?? src.hongScore ?? src.red_score ?? src.scoreRed ?? src.red?.score;
+  const hasResultShape =
+    isMatchResult ||
+    src.matchWinnerColor !== undefined ||
+    (src.matchWinner && typeof src.matchWinner === "object") ||
+    src.matchFinalDecision !== undefined;
+
+  const blueScoreRaw =
+    hasResultShape && src.roundNumber === undefined && src.roundnumber === undefined && src.round === undefined
+      ? undefined
+      : (src.bluePoints ?? src.blueScore ?? src.chungScore ?? src.blue_score ?? src.scoreBlue ?? src.blue?.score);
+  const redScoreRaw =
+    hasResultShape && src.roundNumber === undefined && src.roundnumber === undefined && src.round === undefined
+      ? undefined
+      : (src.redPoints ?? src.redScore ?? src.hongScore ?? src.red_score ?? src.scoreRed ?? src.red?.score);
   const blueGjRaw = src.bluePenalties ?? src.blueGamJeom ?? src.chungGamJeom ?? src.blue_gamjeom ?? src.bluePenalty ?? src.blue?.gamJeom;
   const redGjRaw = src.redPenalties ?? src.redGamJeom ?? src.hongGamJeom ?? src.red_gamjeom ?? src.redPenalty ?? src.red?.gamJeom;
-  const blueRwRaw = src.blueRoundWins ?? src.blueRoundsWon ?? src.chungRoundsWon ?? src.blueRounds ?? src.blue?.roundsWon;
-  const redRwRaw = src.redRoundWins ?? src.redRoundsWon ?? src.hongRoundsWon ?? src.redRounds ?? src.red?.roundsWon;
+  const blueRwRaw =
+    src.blueRoundWins ??
+    src.blueRoundsWon ??
+    src.chungRoundsWon ??
+    src.blueRounds ??
+    src.blue?.roundsWon ??
+    (hasResultShape && src.roundNumber === undefined ? src.bluePoints : undefined);
+  const redRwRaw =
+    src.redRoundWins ??
+    src.redRoundsWon ??
+    src.hongRoundsWon ??
+    src.redRounds ??
+    src.red?.roundsWon ??
+    (hasResultShape && src.roundNumber === undefined ? src.redPoints : undefined);
 
   const blueBodyLvlRaw = src.blueBodyLevel ?? src.category?.bodyLevel;
   const blueHeadLvlRaw = src.blueHeadLevel ?? src.category?.headLevel;
@@ -872,18 +898,31 @@ function parseWaychampPayload(body: any, query: Record<string, string>): ParsedW
   const winTypeRaw = src.matchFinalDecision ?? src.winType ?? src.win_type ?? src.decision ?? src.resultType ?? src.winReason;
 
   let winner: "blue" | "red" | "tie" | null = null;
-  const winnerRaw = String(src.matchWinner ?? src.winner ?? src.winnerSide ?? src.Winner ?? "").trim().toLowerCase();
+  const winnerObjColor =
+    src.matchWinner && typeof src.matchWinner === "object"
+      ? (src.matchWinner.color ?? src.matchWinner.side ?? src.matchWinner.corner ?? "")
+      : "";
+  const winnerString =
+    src.matchWinnerColor ??
+    winnerObjColor ??
+    (typeof src.matchWinner === "string" || typeof src.matchWinner === "number" ? src.matchWinner : "") ??
+    "";
+  const winnerCandidate =
+    String(winnerString).trim() !== ""
+      ? winnerString
+      : (src.winnerColor ?? src.winner ?? src.winnerSide ?? src.Winner ?? "");
+  const winnerRaw = typeof winnerCandidate === "object" ? "" : String(winnerCandidate).trim().toLowerCase();
   if (winnerRaw === "blue" || winnerRaw === "chung" || winnerRaw === "b" || winnerRaw === "1") winner = "blue";
   else if (winnerRaw === "red" || winnerRaw === "hong" || winnerRaw === "r" || winnerRaw === "2") winner = "red";
   else if (winnerRaw === "tie" || winnerRaw === "draw") winner = "tie";
 
   return {
     boutNumber: boutRaw !== undefined && boutRaw !== null && String(boutRaw).trim() !== "" ? String(boutRaw).trim() : undefined,
-    internalId: src.internalId ? String(src.internalId).trim() : undefined,
+    internalId: src.internalId ? String(src.internalId).trim() : src.vmMatchInternalId ? String(src.vmMatchInternalId).trim() : undefined,
     phase: src.phase ? String(src.phase).trim() : undefined,
     round: roundRaw,
     timer: typeof timerRaw === "string" ? timerRaw.trim() : timerRaw,
-    eventType: eventTypeRaw,
+    eventType: eventTypeRaw || (isMatchResult && winner ? "MATCH_FINISHED" : undefined),
     blueName: typeof src.blueAthlete?.name === "string" ? src.blueAthlete.name.trim() : undefined,
     redName: typeof src.redAthlete?.name === "string" ? src.redAthlete.name.trim() : undefined,
     blueScore: parseOptionalNumber(blueScoreRaw),
@@ -1160,7 +1199,7 @@ function applyIncomingUpdateToState(
     redBodyLevel: parsed.redBodyLevel ?? (shouldResetMatchRounds ? undefined : prev?.redBodyLevel),
     redHeadLevel: parsed.redHeadLevel ?? (shouldResetMatchRounds ? undefined : prev?.redHeadLevel),
     redPunchLevel: parsed.redPunchLevel ?? (shouldResetMatchRounds ? undefined : prev?.redPunchLevel),
-    winner: parsed.winner ?? (shouldResetMatchRounds || method !== "GET" ? null : prev?.winner) ?? null,
+    winner: parsed.winner ?? (shouldResetMatchRounds ? null : prev?.winner) ?? null,
     winType: parsed.winType ?? (shouldResetMatchRounds ? undefined : prev?.winType),
     roundScores,
     rawPayload: clampRawPayload(method === "GET" ? query : body),
@@ -1689,7 +1728,8 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       }
 
       if (method === "POST" || method === "PUT" || actionPath.includes("result")) {
-        const parsed = parseWaychampPayload(body, query);
+        const isResultAction = actionPath.includes("result");
+        const parsed = parseWaychampPayload(body, query, isResultAction);
         const { nowIso, resolvedBout } = applyIncomingUpdateToState(
           wc,
           rings,
@@ -1700,7 +1740,11 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
           parsed.winner ? "result" : "ovr",
           mat,
           ringNumber,
-          { ...parsed, action: parsed.winner ? "OVR_MATCH_RESULT" : (actionPath || "OVR_POST") },
+          {
+            ...parsed,
+            action: parsed.winner ? "OVR_MATCH_RESULT" : (actionPath || "OVR_POST"),
+            eventType: parsed.winner ? "MATCH_FINISHED" : parsed.eventType,
+          },
           eventName,
           eventDate
         );
@@ -1711,6 +1755,8 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
           mat,
           ringNumber,
           boutNumber: resolvedBout || null,
+          winner: parsed.winner || null,
+          winType: parsed.winType || null,
           winnerRecorded: Boolean(parsed.winner && resolvedBout),
           timestamp: nowIso,
         });
@@ -2017,7 +2063,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         });
       }
       const { mat, ringNumber } = extractMat(undefined, query, body);
-      const parsed = parseWaychampPayload(body, query);
+      const parsed = parseWaychampPayload(body, query, true);
       if (!parsed.winner) {
         return sendJson(res, 400, {
           status: "error",
