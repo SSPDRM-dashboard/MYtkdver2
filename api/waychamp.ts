@@ -288,6 +288,7 @@ const SYNC_DOC_CACHE = new Map<string, { value: any; expiresAt: number }>();
 const MATCH_HISTORY_CACHE = new Map<string, { value: any[]; expiresAt: number }>();
 const LAST_THROTTLED_WRITE_AT = new Map<string, number>();
 const LAST_EVENT_DEDUPE_BY_MAT = new Map<string, { sig: string; at: number }>();
+const LIVE_TIMER_BY_MAT = new Map<string, { timer: string | number; boutNumber?: string; round?: number | string; lastSeenAt: string }>();
 
 const WAYCHAMP_STATE_TTL_MS = 3_000;
 const STATIC_SYNC_DOC_TTL_MS = 30_000;
@@ -308,23 +309,18 @@ function shouldAllowThrottledWrite(bucketKey: string, intervalMs: number): boole
 }
 
 function isDuplicateEventWrite(mat: string, body: any, parsed: ParsedWaychampPayload): boolean {
-  const ev = String(parsed.eventType || parsed.action || "").trim().toUpperCase();
-  // Never skip lifecycle, penalty, round-transition, or winner-bearing events
-  if (
-    parsed.winner ||
-    ev === "START_ROUND" ||
-    ev === "END_ROUND" ||
-    ev === "ROUND_END" ||
-    ev === "ROUND_FINISHED" ||
-    ev === "NEXT_ROUND" ||
-    ev === "START_MATCH" ||
-    ev === "MATCH_FINISHED" ||
-    ev === "MATCH_END" ||
-    ev === "NEW_MATCH_CONFIGURED"
-  ) {
-    return false;
+  // Always keep the latest live countdown clock in memory with ZERO Firestore write cost
+  if (parsed.timer !== undefined && parsed.timer !== null && parsed.timer !== "") {
+    LIVE_TIMER_BY_MAT.set(mat, {
+      timer: parsed.timer,
+      boutNumber: parsed.boutNumber,
+      round: parsed.round,
+      lastSeenAt: new Date().toISOString(),
+    });
   }
-  const ts = String(body?.tkStrikeSystemTimestamp ?? body?.roundTimestamp ?? "");
+
+  const ev = String(parsed.eventType || parsed.action || "").trim().toUpperCase();
+  const roundWinRaw = String(body?.RoundWin ?? body?.roundWin ?? body?.roundWinner ?? "").trim().toUpperCase();
   const sig = [
     parsed.boutNumber ?? "",
     parsed.round ?? "",
@@ -335,12 +331,34 @@ function isDuplicateEventWrite(mat: string, body: any, parsed: ParsedWaychampPay
     parsed.redGamJeom ?? "",
     parsed.blueRoundsWon ?? "",
     parsed.redRoundsWon ?? "",
-    parsed.timer ?? "",
-    ts,
+    roundWinRaw,
   ].join("|");
   const now = Date.now();
+
+  // Never skip lifecycle, round-transition, or winner-bearing events
+  if (
+    parsed.winner ||
+    ev === "START_ROUND" ||
+    ev === "END_ROUND" ||
+    ev === "ROUND_END" ||
+    ev === "ROUND_FINISHED" ||
+    ev === "NEXT_ROUND" ||
+    ev === "START_MATCH" ||
+    ev === "MATCH_FINISHED" ||
+    ev === "MATCH_END" ||
+    ev === "END_MATCH" ||
+    ev === "NEW_MATCH_CONFIGURED" ||
+    ev === "MATCH_CONFIGURED" ||
+    ev === "RESET_MATCH"
+  ) {
+    LAST_EVENT_DEDUPE_BY_MAT.set(mat, { sig, at: now });
+    return false;
+  }
+
+  // Waychamp can fire eventType:null ticks every ~50ms with new tkStrikeSystemTimestamp values.
+  // Dedupe strictly by actual match state (score/penalties/round/bout/eventType/RoundWin) so we never burn Firestore writes on unchanged ticks.
   const prev = LAST_EVENT_DEDUPE_BY_MAT.get(mat);
-  if (prev && prev.sig === sig && (ts !== "" || now - prev.at < 3_000)) {
+  if (prev && prev.sig === sig) {
     return true;
   }
   LAST_EVENT_DEDUPE_BY_MAT.set(mat, { sig, at: now });
@@ -781,6 +799,14 @@ function resolveMatFromMatchNumber(rings: any[], boutQueue: any[], matchNumber?:
   for (const r of rings) {
     const cb = r?.currentBout?.bout ? String(r.currentBout.bout).trim().toUpperCase().replace(/[^A-Z0-9]/g, "") : "";
     if (cb && cb === normalized) {
+      const rNum = Math.max(1, Number(r.ringNumber) || 1);
+      return { mat: rNum >= 1 && rNum <= 26 ? String.fromCharCode(64 + rNum) : String(rNum), ringNumber: rNum };
+    }
+  }
+  for (const r of rings) {
+    const od = r?.onDeck?.bout ? String(r.onDeck.bout).trim().toUpperCase().replace(/[^A-Z0-9]/g, "") : "";
+    const ih = r?.inTheHole?.bout ? String(r.inTheHole.bout).trim().toUpperCase().replace(/[^A-Z0-9]/g, "") : "";
+    if ((od && od === normalized) || (ih && ih === normalized)) {
       const rNum = Math.max(1, Number(r.ringNumber) || 1);
       return { mat: rNum >= 1 && rNum <= 26 ? String.fromCharCode(64 + rNum) : String(rNum), ringNumber: rNum };
     }
@@ -1423,6 +1449,16 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
             }
             if (!isStatRoundEnded && copy.roundScores[aKey] && !copy.roundScores[aKey].ended) {
               delete copy.roundScores[aKey].winner;
+            }
+          }
+          const liveTimer = LIVE_TIMER_BY_MAT.get(mKey);
+          if (
+            liveTimer &&
+            (!liveTimer.boutNumber || String(liveTimer.boutNumber).trim().toUpperCase() === boutKey)
+          ) {
+            copy.timer = liveTimer.timer;
+            if (liveTimer.lastSeenAt > (copy.lastSeenAt || "")) {
+              copy.lastSeenAt = liveTimer.lastSeenAt;
             }
           }
           enrichedLiveMatStatus[mKey] = copy;

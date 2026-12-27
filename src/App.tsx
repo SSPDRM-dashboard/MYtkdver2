@@ -5207,9 +5207,21 @@ export default function App() {
 
         Object.values(json.liveMatStatus).forEach((matStat) => {
           if (!matStat.boutNumber) return;
-          const targetRing = latestRings.find(
-            r => !r.isDeleted && Number(r.ringNumber) === Number(matStat.ringNumber) && r.currentBout && isBoutMatch(r.currentBout.bout, matStat.boutNumber!)
+          const activeEvtId = currentEventIdRef.current;
+          const matchesActiveEvt = (b?: MatchData | null) =>
+            Boolean(b && (!b.eventId || !activeEvtId || b.eventId === activeEvtId));
+          let targetRing = latestRings.find(
+            r => !r.isDeleted && Number(r.ringNumber) === Number(matStat.ringNumber) && r.currentBout && matchesActiveEvt(r.currentBout) && isBoutMatch(r.currentBout.bout, matStat.boutNumber!)
           );
+          if (!targetRing) {
+            const seenMs = matStat.lastSeenAt ? Date.parse(matStat.lastSeenAt) : 0;
+            const isRecent = seenMs > 0 && Date.now() - seenMs < 15 * 60 * 1000;
+            if (isRecent) {
+              targetRing = latestRings.find(
+                r => !r.isDeleted && r.currentBout && matchesActiveEvt(r.currentBout) && isBoutMatch(r.currentBout.bout, matStat.boutNumber!)
+              );
+            }
+          }
           if (!targetRing?.currentBout) return;
 
           const currentPts = targetRing.currentBout.points || {};
@@ -5441,13 +5453,19 @@ export default function App() {
   const getWaychampMatStatusForRing = (ringNumber: number, currentBout?: MatchData | null): WaychampMatStatus | null => {
     if (!waychampEnabled || !waychampStatusData?.liveMatStatus || !currentBout?.bout) return null;
     const entries = Object.values(waychampStatusData.liveMatStatus) as WaychampMatStatus[];
-    const match = entries.find(
+    const exactMatch = entries.find(
       (m) =>
         Number(m.ringNumber) === Number(ringNumber) &&
         m.boutNumber &&
         isBoutMatch(currentBout.bout, m.boutNumber)
     );
-    return match || null;
+    if (exactMatch) return exactMatch;
+    const recentMatch = entries.find((m) => {
+      if (!m.boutNumber || !isBoutMatch(currentBout.bout, m.boutNumber)) return false;
+      const seenMs = m.lastSeenAt ? Date.parse(m.lastSeenAt) : 0;
+      return seenMs > 0 && Date.now() - seenMs < 15 * 60 * 1000;
+    });
+    return recentMatch || null;
   };
 
   // Poll incoming Waychamp traffic every 10s while ON & tab is visible (uses refs to avoid stale closures & quota drain)
