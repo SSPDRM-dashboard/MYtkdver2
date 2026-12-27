@@ -1758,7 +1758,20 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
           prevMat?.boutNumber &&
           String(prevMat.boutNumber).trim().toUpperCase() === nextBoutStr.trim().toUpperCase()
         );
-        if (!isSameBout) {
+        if (isSameBout) {
+          LIVE_TIMER_BY_MAT.set(mat, {
+            timer: prevMat?.timer ?? "",
+            boutNumber: nextBoutStr,
+            round: prevMat?.round,
+            lastSeenAt: nowIso,
+          });
+        } else {
+          LIVE_TIMER_BY_MAT.set(mat, {
+            timer: "",
+            boutNumber: nextBoutStr,
+            round: 1,
+            lastSeenAt: nowIso,
+          });
           wc.liveMatStatus[mat] = {
             mat,
             ringNumber,

@@ -5157,7 +5157,7 @@ export default function App() {
           if (matKeyUpper === 'POOMSAE' || matKeyUpper === 'VENUE-MANAGEMENT' || matKeyUpper === 'OVR') return;
 
           const seenMs = matStat.lastSeenAt ? Date.parse(matStat.lastSeenAt) : 0;
-          const isRecent = seenMs > 0 && Date.now() - seenMs < 15 * 60 * 1000;
+          const isRecent = seenMs > 0 && Date.now() - seenMs < 60 * 60 * 1000;
           const evUpper = String(matStat.eventType || '').trim().toUpperCase();
           const isFinished =
             Boolean(matStat.winner) ||
@@ -5166,76 +5166,89 @@ export default function App() {
             evUpper === 'END_MATCH';
           if (!isRecent || isFinished) return;
 
-          const ringObj = latestRings.find(r => !r.isDeleted && Number(r.ringNumber) === Number(matStat.ringNumber));
-          if (!ringObj) return;
-
           const matchesEvt = (b?: MatchData | null) =>
             Boolean(b && (!b.eventId || !activeEvtId || b.eventId === activeEvtId));
 
-          // Already following this exact bout
-          if (ringObj.currentBout && matchesEvt(ringObj.currentBout) && isBoutMatch(ringObj.currentBout.bout, matStat.boutNumber)) {
-            return;
-          }
-
-          let promoted: MatchData | null = null;
-          let source: 'onDeck' | 'inTheHole' | 'queue' | 'suspended' | null = null;
-          let queueItemId: string | null = null;
-
-          if (ringObj.onDeck && matchesEvt(ringObj.onDeck) && isBoutMatch(ringObj.onDeck.bout, matStat.boutNumber)) {
-            promoted = ringObj.onDeck;
-            source = 'onDeck';
-          } else if (ringObj.inTheHole && matchesEvt(ringObj.inTheHole) && isBoutMatch(ringObj.inTheHole.bout, matStat.boutNumber)) {
-            promoted = ringObj.inTheHole;
-            source = 'inTheHole';
-          } else {
+          const findBoutOnRing = (candidate: RingStatus) => {
+            if (candidate.onDeck && matchesEvt(candidate.onDeck) && isBoutMatch(candidate.onDeck.bout, matStat.boutNumber!)) {
+              return { promoted: candidate.onDeck, source: 'onDeck' as const, queueItemId: null as string | null };
+            }
+            if (candidate.inTheHole && matchesEvt(candidate.inTheHole) && isBoutMatch(candidate.inTheHole.bout, matStat.boutNumber!)) {
+              return { promoted: candidate.inTheHole, source: 'inTheHole' as const, queueItemId: null as string | null };
+            }
             const qMatch = boutQueueRef.current.find(
-              q => Number(q.data.ring) === Number(matStat.ringNumber) && matchesEvt(q.data) && isBoutMatch(q.data.bout, matStat.boutNumber!)
+              q => Number(q.data.ring) === Number(candidate.ringNumber) && matchesEvt(q.data) && isBoutMatch(q.data.bout, matStat.boutNumber!)
             );
             if (qMatch) {
-              promoted = qMatch.data;
-              source = 'queue';
-              queueItemId = qMatch.id;
-            } else {
-              const sMatch = (ringObj.suspendedBouts || []).find(
-                b => matchesEvt(b) && isBoutMatch(b.bout, matStat.boutNumber!)
-              );
-              if (sMatch) {
-                promoted = sMatch;
-                source = 'suspended';
+              return { promoted: qMatch.data, source: 'queue' as const, queueItemId: qMatch.id };
+            }
+            const sMatch = (candidate.suspendedBouts || []).find(
+              b => matchesEvt(b) && isBoutMatch(b.bout, matStat.boutNumber!)
+            );
+            if (sMatch) {
+              return { promoted: sMatch, source: 'suspended' as const, queueItemId: null as string | null };
+            }
+            return null;
+          };
+
+          // Prefer matching ringNumber, otherwise check any active ring holding this exact boutNumber
+          let ringObj = latestRings.find(r => !r.isDeleted && Number(r.ringNumber) === Number(matStat.ringNumber));
+          if (ringObj && ringObj.currentBout && matchesEvt(ringObj.currentBout) && isBoutMatch(ringObj.currentBout.bout, matStat.boutNumber)) {
+            return;
+          }
+          let found = ringObj ? findBoutOnRing(ringObj) : null;
+          if (!found) {
+            const alreadyActiveElsewhere = latestRings.some(
+              r => !r.isDeleted && r.currentBout && matchesEvt(r.currentBout) && isBoutMatch(r.currentBout.bout, matStat.boutNumber!)
+            );
+            if (alreadyActiveElsewhere) return;
+            for (const candidate of latestRings) {
+              if (candidate.isDeleted) continue;
+              const match = findBoutOnRing(candidate);
+              if (match) {
+                ringObj = candidate;
+                found = match;
+                break;
               }
             }
           }
 
-          if (!promoted || !source) return;
+          if (!ringObj || !found) return;
+          const { promoted, source, queueItemId } = found;
+          const targetRingNumber = ringObj.ringNumber;
           const promotedBout: MatchData = { ...promoted, eventId: promoted.eventId || activeEvtId || null, points: promoted.points || {} };
-          latestRings = latestRings.map(r => {
-            if (r.ringNumber !== ringObj.ringNumber) return r;
-            let nextSuspended = r.suspendedBouts ? [...r.suspendedBouts] : [];
-            if (source === 'suspended') {
-              nextSuspended = nextSuspended.filter(b => !isBoutMatch(b.bout, matStat.boutNumber!));
-            }
-            if (
-              r.currentBout &&
-              hasPlayers(r.currentBout) &&
-              !isBoutMatch(r.currentBout.bout, promotedBout.bout) &&
-              !nextSuspended.some(b => isBoutMatch(b.bout, r.currentBout!.bout))
-            ) {
-              nextSuspended.push({ ...r.currentBout, eventId: r.currentBout.eventId || activeEvtId || null });
-            }
-            return {
-              ...r,
-              currentBout: promotedBout,
-              onDeck: source === 'onDeck' ? r.inTheHole : r.onDeck,
-              inTheHole: source === 'onDeck' || source === 'inTheHole' ? null : r.inTheHole,
-              suspendedBouts: nextSuspended,
-              nextBoutNumber: promotedBout.bout ? getBoutNumber(promotedBout.bout) + 1 : r.nextBoutNumber,
-            };
-          });
+          const applyPromotion = (list: RingStatus[]) =>
+            list.map(r => {
+              if (r.ringNumber !== targetRingNumber) return r;
+              let nextSuspended = r.suspendedBouts ? [...r.suspendedBouts] : [];
+              if (source === 'suspended') {
+                nextSuspended = nextSuspended.filter(b => !isBoutMatch(b.bout, matStat.boutNumber!));
+              }
+              if (
+                r.currentBout &&
+                hasPlayers(r.currentBout) &&
+                !isBoutMatch(r.currentBout.bout, promotedBout.bout) &&
+                !nextSuspended.some(b => isBoutMatch(b.bout, r.currentBout!.bout))
+              ) {
+                nextSuspended.push({ ...r.currentBout, eventId: r.currentBout.eventId || activeEvtId || null });
+              }
+              return {
+                ...r,
+                currentBout: promotedBout,
+                onDeck: source === 'onDeck' ? r.inTheHole : r.onDeck,
+                inTheHole: source === 'onDeck' || source === 'inTheHole' ? null : r.inTheHole,
+                suspendedBouts: nextSuspended,
+                nextBoutNumber: promotedBout.bout ? getBoutNumber(promotedBout.bout) + 1 : r.nextBoutNumber,
+              };
+            });
+
+          latestRings = applyPromotion(latestRings);
           delete lastWaychampScoreSyncRef.current[matStat.mat];
           ringsRef.current = latestRings;
-          setRings(() => {
-            localStorage.setItem('tkd_rings', JSON.stringify(latestRings));
-            return latestRings;
+          setRings(prev => {
+            const updated = applyPromotion(prev);
+            localStorage.setItem('tkd_rings', JSON.stringify(updated));
+            return updated;
           });
           if (source === 'queue' && queueItemId) {
             setBoutQueue(prev => {
