@@ -1848,10 +1848,14 @@ export default function App() {
   const lastWaychampScoreSyncRef = useRef<Record<string, string>>({});
   const lastWaychampSyncPayloadRef = useRef<string>('');
   const ringsRef = useRef<RingStatus[]>(rings);
+  const boutQueueRef = useRef(boutQueue);
+  const currentEventIdRef = useRef<string | null>(currentEventId);
   const waychampAutoApplyRef = useRef<boolean>(waychampAutoApply);
   const handlePointsUpdateAppRef = useRef<(ringNumber: number, boutNumber: string | number, newPoints: any) => Promise<void>>(async () => {});
   const executeWinnerSelectRef = useRef<(ringNumber: number, boutNumber: string | number, winner: string, winType?: string) => Promise<void>>(async () => {});
   ringsRef.current = rings;
+  boutQueueRef.current = boutQueue;
+  currentEventIdRef.current = currentEventId;
   waychampAutoApplyRef.current = waychampAutoApply;
 
   const handleSaveTeamLogo = (key: string, url: string) => {
@@ -4498,7 +4502,7 @@ export default function App() {
     let pulledFromQueue = false;
     let nextItemToPull: {id: string, data: MatchData} | null = null;
 
-    if (autoPullRings[ringNumber] && !ring?.onDeck) {
+    if (autoPullRings[ringNumber] && !ring?.onDeck && !ring?.inTheHole) {
       if (ringQueue.length > 0) {
         nextItemToPull = ringQueue[0];
         pulledFromQueue = true;
@@ -4508,8 +4512,8 @@ export default function App() {
     setRings(prev => {
       const updated = prev.map(r => {
         if (r.ringNumber === ringNumber) {
-          let nextBout = r.onDeck;
-          let nextNextBout = r.inTheHole;
+          let nextBout = r.onDeck || r.inTheHole;
+          let nextNextBout = r.onDeck ? r.inTheHole : null;
           
           if (!nextBout && pulledFromQueue && nextItemToPull) {
             nextBout = nextItemToPull.data;
@@ -4538,7 +4542,7 @@ export default function App() {
     }
 
     // Sync the new current bout to Google Sheets if it exists
-    const nextBoutToSyncWin = ring?.onDeck || (pulledFromQueue && nextItemToPull ? nextItemToPull.data : null);
+    const nextBoutToSyncWin = ring?.onDeck || ring?.inTheHole || (pulledFromQueue && nextItemToPull ? nextItemToPull.data : null);
     if (nextBoutToSyncWin && activeUrl) {
       const dataToSync = { ...nextBoutToSyncWin, ring: nextBoutToSyncWin.originalRing || nextBoutToSyncWin.ring };
       syncToGoogleSheets(activeUrl, dataToSync, getCurrentEventName());
@@ -5141,7 +5145,66 @@ export default function App() {
 
       // Sync live round scores & round winners (R1, R2, R3) pushed from Waychamp into active ring bouts
       if (json.enabled && json.liveMatStatus) {
-        const latestRings = ringsRef.current;
+        let latestRings = ringsRef.current;
+        const activeEvtId = currentEventIdRef.current;
+
+        // If Waychamp is already live on a bout sitting in onDeck/inTheHole/boutQueue while the ring is inactive,
+        // automatically promote that matching bout into currentBout (never overwrites a different active bout).
+        Object.values(json.liveMatStatus).forEach((matStat) => {
+          if (!matStat.boutNumber) return;
+          const ringObj = latestRings.find(r => !r.isDeleted && Number(r.ringNumber) === Number(matStat.ringNumber));
+          if (!ringObj || ringObj.currentBout) return;
+
+          const matchesEvt = (b?: MatchData | null) =>
+            Boolean(b && (!b.eventId || !activeEvtId || b.eventId === activeEvtId));
+
+          let promoted: MatchData | null = null;
+          let source: 'onDeck' | 'inTheHole' | 'queue' | null = null;
+          let queueItemId: string | null = null;
+
+          if (ringObj.onDeck && matchesEvt(ringObj.onDeck) && isBoutMatch(ringObj.onDeck.bout, matStat.boutNumber)) {
+            promoted = ringObj.onDeck;
+            source = 'onDeck';
+          } else if (ringObj.inTheHole && matchesEvt(ringObj.inTheHole) && isBoutMatch(ringObj.inTheHole.bout, matStat.boutNumber)) {
+            promoted = ringObj.inTheHole;
+            source = 'inTheHole';
+          } else {
+            const qMatch = boutQueueRef.current.find(
+              q => Number(q.data.ring) === Number(matStat.ringNumber) && matchesEvt(q.data) && isBoutMatch(q.data.bout, matStat.boutNumber!)
+            );
+            if (qMatch) {
+              promoted = qMatch.data;
+              source = 'queue';
+              queueItemId = qMatch.id;
+            }
+          }
+
+          if (!promoted || !source) return;
+          const promotedBout: MatchData = { ...promoted, eventId: promoted.eventId || activeEvtId || null, points: promoted.points || {} };
+          latestRings = latestRings.map(r => {
+            if (r.ringNumber !== ringObj.ringNumber) return r;
+            return {
+              ...r,
+              currentBout: promotedBout,
+              onDeck: source === 'onDeck' ? r.inTheHole : r.onDeck,
+              inTheHole: source === 'onDeck' || source === 'inTheHole' ? null : r.inTheHole,
+              nextBoutNumber: promotedBout.bout ? getBoutNumber(promotedBout.bout) + 1 : r.nextBoutNumber,
+            };
+          });
+          ringsRef.current = latestRings;
+          setRings(() => {
+            localStorage.setItem('tkd_rings', JSON.stringify(latestRings));
+            return latestRings;
+          });
+          if (source === 'queue' && queueItemId) {
+            setBoutQueue(prev => {
+              const updated = prev.filter(q => q.id !== queueItemId);
+              localStorage.setItem('tkd_bout_queue', JSON.stringify(updated));
+              return updated;
+            });
+          }
+        });
+
         Object.values(json.liveMatStatus).forEach((matStat) => {
           if (!matStat.boutNumber) return;
           const targetRing = latestRings.find(
