@@ -1363,7 +1363,8 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
   }
 
   try {
-    const { pathname, query, originalUrl } = parseRouteAndQuery(req);
+    const { pathname: rawPathname, query, originalUrl } = parseRouteAndQuery(req);
+    const pathname = rawPathname.replace(/\/{2,}/g, "/");
     const body = await readRequestBody(req);
     const baseUrl = getSafeBaseUrl(req);
     const authRequired = Boolean(process.env.WAYCHAMP_API_KEY?.trim());
@@ -2523,6 +2524,18 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       }
     }
 
+    // Log unmatched routes in memory (zero Firestore writes) so unknown Waychamp Poomsae/OVR paths are immediately visible
+    pushMemoryLog({
+      id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: new Date().toISOString(),
+      endpoint: /venue-management|poomsae|match-[ds]p/i.test(pathname) ? "poomsae" : "ovr",
+      method,
+      path: originalUrl,
+      query,
+      mat: "UNKNOWN",
+      body: clampRawPayload(body),
+      summary: `UNMATCHED 404: ${method} ${pathname}`,
+    });
     // Never return HTML for unknown API/listener paths
     return sendJson(res, 404, {
       status: "not_found",
