@@ -5148,18 +5148,37 @@ export default function App() {
         let latestRings = ringsRef.current;
         const activeEvtId = currentEventIdRef.current;
 
-        // If Waychamp is already live on a bout sitting in onDeck/inTheHole/boutQueue while the ring is inactive,
-        // automatically promote that matching bout into currentBout (never overwrites a different active bout).
+        // Always follow Waychamp when it loads or starts a new match (within the last 15 minutes):
+        // promote the matching bout from onDeck/inTheHole/queue/suspended into currentBout,
+        // safely moving any different previous active bout into suspendedBouts so nothing is lost.
         Object.values(json.liveMatStatus).forEach((matStat) => {
           if (!matStat.boutNumber) return;
+          const matKeyUpper = String(matStat.mat || '').trim().toUpperCase();
+          if (matKeyUpper === 'POOMSAE' || matKeyUpper === 'VENUE-MANAGEMENT' || matKeyUpper === 'OVR') return;
+
+          const seenMs = matStat.lastSeenAt ? Date.parse(matStat.lastSeenAt) : 0;
+          const isRecent = seenMs > 0 && Date.now() - seenMs < 15 * 60 * 1000;
+          const evUpper = String(matStat.eventType || '').trim().toUpperCase();
+          const isFinished =
+            Boolean(matStat.winner) ||
+            evUpper === 'MATCH_FINISHED' ||
+            evUpper === 'MATCH_END' ||
+            evUpper === 'END_MATCH';
+          if (!isRecent || isFinished) return;
+
           const ringObj = latestRings.find(r => !r.isDeleted && Number(r.ringNumber) === Number(matStat.ringNumber));
-          if (!ringObj || ringObj.currentBout) return;
+          if (!ringObj) return;
 
           const matchesEvt = (b?: MatchData | null) =>
             Boolean(b && (!b.eventId || !activeEvtId || b.eventId === activeEvtId));
 
+          // Already following this exact bout
+          if (ringObj.currentBout && matchesEvt(ringObj.currentBout) && isBoutMatch(ringObj.currentBout.bout, matStat.boutNumber)) {
+            return;
+          }
+
           let promoted: MatchData | null = null;
-          let source: 'onDeck' | 'inTheHole' | 'queue' | null = null;
+          let source: 'onDeck' | 'inTheHole' | 'queue' | 'suspended' | null = null;
           let queueItemId: string | null = null;
 
           if (ringObj.onDeck && matchesEvt(ringObj.onDeck) && isBoutMatch(ringObj.onDeck.bout, matStat.boutNumber)) {
@@ -5176,6 +5195,14 @@ export default function App() {
               promoted = qMatch.data;
               source = 'queue';
               queueItemId = qMatch.id;
+            } else {
+              const sMatch = (ringObj.suspendedBouts || []).find(
+                b => matchesEvt(b) && isBoutMatch(b.bout, matStat.boutNumber!)
+              );
+              if (sMatch) {
+                promoted = sMatch;
+                source = 'suspended';
+              }
             }
           }
 
@@ -5183,14 +5210,28 @@ export default function App() {
           const promotedBout: MatchData = { ...promoted, eventId: promoted.eventId || activeEvtId || null, points: promoted.points || {} };
           latestRings = latestRings.map(r => {
             if (r.ringNumber !== ringObj.ringNumber) return r;
+            let nextSuspended = r.suspendedBouts ? [...r.suspendedBouts] : [];
+            if (source === 'suspended') {
+              nextSuspended = nextSuspended.filter(b => !isBoutMatch(b.bout, matStat.boutNumber!));
+            }
+            if (
+              r.currentBout &&
+              hasPlayers(r.currentBout) &&
+              !isBoutMatch(r.currentBout.bout, promotedBout.bout) &&
+              !nextSuspended.some(b => isBoutMatch(b.bout, r.currentBout!.bout))
+            ) {
+              nextSuspended.push({ ...r.currentBout, eventId: r.currentBout.eventId || activeEvtId || null });
+            }
             return {
               ...r,
               currentBout: promotedBout,
               onDeck: source === 'onDeck' ? r.inTheHole : r.onDeck,
               inTheHole: source === 'onDeck' || source === 'inTheHole' ? null : r.inTheHole,
+              suspendedBouts: nextSuspended,
               nextBoutNumber: promotedBout.bout ? getBoutNumber(promotedBout.bout) + 1 : r.nextBoutNumber,
             };
           });
+          delete lastWaychampScoreSyncRef.current[matStat.mat];
           ringsRef.current = latestRings;
           setRings(() => {
             localStorage.setItem('tkd_rings', JSON.stringify(latestRings));
