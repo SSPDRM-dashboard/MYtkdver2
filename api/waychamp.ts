@@ -2510,6 +2510,18 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
           });
 
           if (hasResultChange) {
+            const bNum = blueScoreStr !== "" && Number.isFinite(Number(blueScoreStr)) ? Number(blueScoreStr) : undefined;
+            const rNum = redScoreStr !== "" && Number.isFinite(Number(redScoreStr)) ? Number(redScoreStr) : undefined;
+            const prevRoundScores = wc.liveMatStatus[mat]?.roundScores ? { ...wc.liveMatStatus[mat].roundScores } : {};
+            if (bNum !== undefined || rNum !== undefined || parsed.winner) {
+              prevRoundScores["1"] = {
+                ...(prevRoundScores["1"] || {}),
+                ...(bNum !== undefined ? { blue: bNum } : {}),
+                ...(rNum !== undefined ? { red: rNum } : {}),
+                ...(parsed.winner === "blue" ? { winner: "Blue" as const } : parsed.winner === "red" ? { winner: "Red" as const } : {}),
+                ended: Boolean(parsed.winner),
+              };
+            }
             wc.liveMatStatus[mat] = {
               ...(wc.liveMatStatus[mat] || {}),
               mat,
@@ -2520,10 +2532,12 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
               eventType: parsed.winner ? "MATCH_FINISHED" : wc.liveMatStatus[mat]?.eventType,
               boutNumber: resolvedBout || wc.liveMatStatus[mat]?.boutNumber,
               internalId: parsed.internalId ?? wc.liveMatStatus[mat]?.internalId,
-              blueScore: blueScoreStr !== "" && Number.isFinite(Number(blueScoreStr)) ? Number(blueScoreStr) : wc.liveMatStatus[mat]?.blueScore,
-              redScore: redScoreStr !== "" && Number.isFinite(Number(redScoreStr)) ? Number(redScoreStr) : wc.liveMatStatus[mat]?.redScore,
+              round: 1,
+              blueScore: bNum ?? wc.liveMatStatus[mat]?.blueScore,
+              redScore: rNum ?? wc.liveMatStatus[mat]?.redScore,
               winner: parsed.winner ?? wc.liveMatStatus[mat]?.winner ?? null,
               winType: parsed.winType ?? wc.liveMatStatus[mat]?.winType,
+              roundScores: prevRoundScores,
             };
             await saveWaychampState(wc);
           }
@@ -2806,6 +2820,26 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
           summary: `Poomsae ${isSp ? "SP" : "DP"} Results Mat ${mat} (Ring ${ringNumber}) → ${boundedItems.length} item(s)${hasResultChange ? "" : " (unchanged)"}`,
         });
         if (hasResultChange) {
+          const latestSp = isSp ? wc.pendingPoomsaeResults.find((r) => r.mode === "sp" && r.mat === mat) : undefined;
+          const bSp = latestSp?.blueTotalGrade !== undefined && latestSp.blueTotalGrade !== "" && Number.isFinite(Number(latestSp.blueTotalGrade))
+            ? Number(latestSp.blueTotalGrade)
+            : undefined;
+          const rSp = latestSp?.redTotalGrade !== undefined && latestSp.redTotalGrade !== "" && Number.isFinite(Number(latestSp.redTotalGrade))
+            ? Number(latestSp.redTotalGrade)
+            : undefined;
+          const spWinner = latestSp?.winnerColor === "BLUE" ? "blue" : latestSp?.winnerColor === "RED" ? "red" : null;
+          const prevSpBout = wc.liveMatStatus[mat]?.boutNumber;
+          const sameSpBout = Boolean(latestSp?.boutNumber && prevSpBout && String(prevSpBout).trim().toUpperCase() === String(latestSp.boutNumber).trim().toUpperCase());
+          const nextRoundScores = sameSpBout && wc.liveMatStatus[mat]?.roundScores ? { ...wc.liveMatStatus[mat].roundScores } : {};
+          if (latestSp && (bSp !== undefined || rSp !== undefined || spWinner)) {
+            nextRoundScores["1"] = {
+              ...(nextRoundScores["1"] || {}),
+              ...(bSp !== undefined ? { blue: bSp } : {}),
+              ...(rSp !== undefined ? { red: rSp } : {}),
+              ...(spWinner === "blue" ? { winner: "Blue" as const } : spWinner === "red" ? { winner: "Red" as const } : {}),
+              ended: Boolean(spWinner),
+            };
+          }
           wc.liveMatStatus[mat] = {
             ...(wc.liveMatStatus[mat] || {}),
             mat,
@@ -2813,7 +2847,17 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
             connected: true,
             lastSeenAt: nowIso,
             lastAction: `Poomsae ${isSp ? "SP" : "DP"} Result (${boundedItems.length})`,
-            winner: wc.liveMatStatus[mat]?.winner ?? null,
+            ...(latestSp
+              ? {
+                  boutNumber: latestSp.boutNumber,
+                  round: 1,
+                  blueScore: bSp ?? wc.liveMatStatus[mat]?.blueScore,
+                  redScore: rSp ?? wc.liveMatStatus[mat]?.redScore,
+                  roundScores: nextRoundScores,
+                  eventType: spWinner ? "MATCH_FINISHED" : wc.liveMatStatus[mat]?.eventType,
+                  winner: spWinner ?? (sameSpBout ? wc.liveMatStatus[mat]?.winner : null) ?? null,
+                }
+              : { winner: wc.liveMatStatus[mat]?.winner ?? null }),
           };
           await saveWaychampState(wc);
         }

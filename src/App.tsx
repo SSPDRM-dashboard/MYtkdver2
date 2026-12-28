@@ -5000,11 +5000,18 @@ export default function App() {
     const ring = ringsRef.current.find(r => r.ringNumber === ringNumber);
     const targetSyncRing = ring?.currentBout?.originalRing || ringNumber;
 
+    const nextRingsSync = ringsRef.current.map(r =>
+      r.ringNumber === ringNumber && r.currentBout && isBoutMatch(r.currentBout.bout, boutNumber)
+        ? { ...r, currentBout: { ...r.currentBout, points: newPoints } }
+        : r
+    );
+    ringsRef.current = nextRingsSync;
     setRings(prev => {
       const updated = prev.map(r => r.ringNumber === ringNumber && r.currentBout && isBoutMatch(r.currentBout.bout, boutNumber) ? { 
         ...r, 
         currentBout: { ...r.currentBout, points: newPoints }
       } : r);
+      ringsRef.current = updated;
       localStorage.setItem('tkd_rings', JSON.stringify(updated));
       return updated;
     });
