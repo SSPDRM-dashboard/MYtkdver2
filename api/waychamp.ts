@@ -297,7 +297,10 @@ const PING_WRITE_THROTTLE_MS = 60_000;
 const LIST_WRITE_THROTTLE_MS = 15_000;
 
 function getSyncDocTtl(key: string): number {
-  return key === "tkd_waychamp_state" ? WAYCHAMP_STATE_TTL_MS : STATIC_SYNC_DOC_TTL_MS;
+  if (key === "tkd_waychamp_state" || key === "tkd_rings" || key === "tkd_bout_queue") {
+    return WAYCHAMP_STATE_TTL_MS;
+  }
+  return STATIC_SYNC_DOC_TTL_MS;
 }
 
 function shouldAllowThrottledWrite(bucketKey: string, intervalMs: number): boolean {
@@ -1554,6 +1557,9 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       }
 
       if (pathname === "/api/waychamp/sync-rings" && method === "POST") {
+        // Evict cached ring/queue docs so Waychamp Poomsae/OVR immediately sees newly pulled MY-TKD matches (0 extra Firestore writes)
+        SYNC_DOC_CACHE.delete("tkd_rings");
+        SYNC_DOC_CACHE.delete("tkd_bout_queue");
         const nextName = typeof body?.eventName === "string" ? body.eventName : wc.eventName;
         const nextDate = typeof body?.eventDate === "string" ? body.eventDate : wc.eventDate;
         const shouldWrite = nextName !== wc.eventName || nextDate !== wc.eventDate;
@@ -2353,9 +2359,10 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
                   red_club: selectedSummary.redClub,
                 }
               : null);
+          const nowIso = new Date().toISOString();
           pushMemoryLog({
             id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-            timestamp: new Date().toISOString(),
+            timestamp: nowIso,
             endpoint: "poomsae",
             method,
             path: originalUrl,
@@ -2366,6 +2373,49 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
               ? `Poomsae NextMatch Mat ${mat} (Ring ${ringNumber}) → #${sourceBout.bout}`
               : `Poomsae NextMatch Mat ${mat} (Ring ${ringNumber}) → No bout available`,
           });
+          if (sourceBout) {
+            const nextBoutStr = String(sourceBout.bout);
+            const prevMat = wc.liveMatStatus[mat];
+            const isSameBout = Boolean(
+              prevMat?.boutNumber &&
+              String(prevMat.boutNumber).trim().toUpperCase() === nextBoutStr.trim().toUpperCase()
+            );
+            if (isSameBout) {
+              LIVE_TIMER_BY_MAT.set(mat, {
+                timer: prevMat?.timer ?? "",
+                boutNumber: nextBoutStr,
+                round: prevMat?.round,
+                lastSeenAt: nowIso,
+              });
+            } else {
+              LIVE_TIMER_BY_MAT.set(mat, {
+                timer: "",
+                boutNumber: nextBoutStr,
+                round: 1,
+                lastSeenAt: nowIso,
+              });
+              wc.liveMatStatus[mat] = {
+                mat,
+                ringNumber,
+                connected: true,
+                lastSeenAt: nowIso,
+                lastAction: `Poomsae Loaded Match #${nextBoutStr}`,
+                boutNumber: nextBoutStr,
+                blueName: String(sourceBout.blue_name || ""),
+                redName: String(sourceBout.red_name || ""),
+                round: 1,
+                blueScore: 0,
+                redScore: 0,
+                blueGamJeom: 0,
+                redGamJeom: 0,
+                blueRoundsWon: 0,
+                redRoundsWon: 0,
+                winner: null,
+                roundScores: {},
+              };
+              await saveWaychampState(wc);
+            }
+          }
           if (!sourceBout) {
             return sendJson(res, 404, {
               status: "no_match",
