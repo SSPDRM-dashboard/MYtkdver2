@@ -912,9 +912,26 @@ function parseWaychampPayload(body: any, query: Record<string, string>, isMatchR
       ? winnerString
       : (src.winnerColor ?? src.winner ?? src.winnerSide ?? src.Winner ?? "");
   const winnerRaw = typeof winnerCandidate === "object" ? "" : String(winnerCandidate).trim().toLowerCase();
-  if (winnerRaw === "blue" || winnerRaw === "chung" || winnerRaw === "b" || winnerRaw === "1") winner = "blue";
-  else if (winnerRaw === "red" || winnerRaw === "hong" || winnerRaw === "r" || winnerRaw === "2") winner = "red";
-  else if (winnerRaw === "tie" || winnerRaw === "draw") winner = "tie";
+  if (
+    winnerRaw === "blue" ||
+    winnerRaw === "chung" ||
+    winnerRaw === "b" ||
+    winnerRaw === "1" ||
+    winnerRaw.includes("青") ||
+    winnerRaw.includes("蓝")
+  ) {
+    winner = "blue";
+  } else if (
+    winnerRaw === "red" ||
+    winnerRaw === "hong" ||
+    winnerRaw === "r" ||
+    winnerRaw === "2" ||
+    winnerRaw.includes("红")
+  ) {
+    winner = "red";
+  } else if (winnerRaw === "tie" || winnerRaw === "draw" || winnerRaw.includes("平")) {
+    winner = "tie";
+  }
 
   return {
     boutNumber: boutRaw !== undefined && boutRaw !== null && String(boutRaw).trim() !== "" ? String(boutRaw).trim() : undefined,
@@ -2362,25 +2379,105 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
 
         if (action === "match-result") {
           const parsed = parseWaychampPayload(body, query, true);
-          const { nowIso, resolvedBout } = applyIncomingUpdateToState(
-            wc,
-            rings,
+          const nowIso = new Date().toISOString();
+          const str = (v: any, max = 120) => (v === undefined || v === null ? "" : String(v).trim().slice(0, max));
+          const resolvedBout =
+            parsed.boutNumber ||
+            wc.liveMatStatus[mat]?.boutNumber ||
+            "";
+          const winnerColor: "BLUE" | "RED" | "" =
+            parsed.winner === "blue" ? "BLUE" : parsed.winner === "red" ? "RED" : "";
+          const blueScoreStr =
+            body?.bluePoints !== undefined && body?.bluePoints !== null && body?.bluePoints !== ""
+              ? str(body.bluePoints, 20)
+              : body?.blueScore !== undefined && body?.blueScore !== null && body?.blueScore !== ""
+                ? str(body.blueScore, 20)
+                : "";
+          const redScoreStr =
+            body?.redPoints !== undefined && body?.redPoints !== null && body?.redPoints !== ""
+              ? str(body.redPoints, 20)
+              : body?.redScore !== undefined && body?.redScore !== null && body?.redScore !== ""
+                ? str(body.redScore, 20)
+                : "";
+          const winnerName =
+            body?.matchWinner && typeof body.matchWinner === "object"
+              ? str(body.matchWinner.name, 100)
+              : "";
+          const winnerClub =
+            body?.matchWinner && typeof body.matchWinner === "object"
+              ? str(body.matchWinner.flagAbbreviation, 80)
+              : "";
+
+          let hasResultChange = false;
+          if (resolvedBout) {
+            const entry: WaychampPoomsaePendingResult = {
+              id: `pm_sp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+              receivedAt: nowIso,
+              mode: "sp",
+              mat,
+              ringNumber,
+              boutNumber: resolvedBout,
+              phase: str(body?.phase, 40),
+              status: str(parsed.winType || "PTF", 40),
+              category: "",
+              blueName: winnerColor === "BLUE" ? winnerName : "",
+              blueCompany: winnerColor === "BLUE" ? winnerClub : "",
+              blueTotalGrade: blueScoreStr,
+              redName: winnerColor === "RED" ? winnerName : "",
+              redCompany: winnerColor === "RED" ? winnerClub : "",
+              redTotalGrade: redScoreStr,
+              winnerColor,
+              eventName,
+              eventDate,
+            };
+            const prevSame = wc.pendingPoomsaeResults.find(
+              (r) => r.mode === "sp" && r.mat === mat && r.boutNumber === resolvedBout
+            );
+            const sig = (r: WaychampPoomsaePendingResult) =>
+              `${r.winnerColor || ""}|${r.blueTotalGrade || ""}|${r.redTotalGrade || ""}|${r.status || ""}`;
+            if (!prevSame || sig(prevSame) !== sig(entry)) {
+              hasResultChange = true;
+              wc.pendingPoomsaeResults = wc.pendingPoomsaeResults.filter(
+                (r) => !(r.mode === "sp" && r.mat === mat && r.boutNumber === resolvedBout)
+              );
+              wc.pendingPoomsaeResults.unshift(entry);
+              if (wc.pendingPoomsaeResults.length > MAX_PENDING_RESULTS) {
+                wc.pendingPoomsaeResults.length = MAX_PENDING_RESULTS;
+              }
+            }
+          }
+
+          pushMemoryLog({
+            id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            timestamp: nowIso,
+            endpoint: "poomsae",
             method,
-            originalUrl,
+            path: originalUrl,
             query,
-            body,
-            parsed.winner ? "result" : "poomsae",
             mat,
-            ringNumber,
-            {
-              ...parsed,
-              action: parsed.winner ? "POOMSAE_MATCH_RESULT" : "POOMSAE_RESULT_POST",
-              eventType: parsed.winner ? "MATCH_FINISHED" : parsed.eventType,
-            },
-            eventName,
-            eventDate
-          );
-          await saveWaychampState(wc);
+            body: clampRawPayload(body),
+            summary: `Poomsae Match Result Mat ${mat} (Ring ${ringNumber}) #${resolvedBout || "?"} → ${winnerColor || "NO WINNER"} (${blueScoreStr || "-"}-${redScoreStr || "-"})${hasResultChange ? "" : " (unchanged)"}`,
+          });
+
+          if (hasResultChange) {
+            wc.liveMatStatus[mat] = {
+              ...(wc.liveMatStatus[mat] || {}),
+              mat,
+              ringNumber,
+              connected: true,
+              lastSeenAt: nowIso,
+              lastAction: `Poomsae Result #${resolvedBout} (${blueScoreStr || "0"}-${redScoreStr || "0"})`,
+              eventType: parsed.winner ? "MATCH_FINISHED" : wc.liveMatStatus[mat]?.eventType,
+              boutNumber: resolvedBout || wc.liveMatStatus[mat]?.boutNumber,
+              internalId: parsed.internalId ?? wc.liveMatStatus[mat]?.internalId,
+              blueScore: blueScoreStr !== "" && Number.isFinite(Number(blueScoreStr)) ? Number(blueScoreStr) : wc.liveMatStatus[mat]?.blueScore,
+              redScore: redScoreStr !== "" && Number.isFinite(Number(redScoreStr)) ? Number(redScoreStr) : wc.liveMatStatus[mat]?.redScore,
+              winner: parsed.winner ?? wc.liveMatStatus[mat]?.winner ?? null,
+              winType: parsed.winType ?? wc.liveMatStatus[mat]?.winType,
+            };
+            await saveWaychampState(wc);
+          }
+
           return sendJson(res, 200, {
             status: "ok",
             received: true,
@@ -2389,6 +2486,8 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
             boutNumber: resolvedBout || null,
             winner: parsed.winner || null,
             winType: parsed.winType || null,
+            blueTotalGrade: blueScoreStr || null,
+            redTotalGrade: redScoreStr || null,
             winnerRecorded: Boolean(parsed.winner && resolvedBout),
             timestamp: nowIso,
           });
@@ -2568,7 +2667,12 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
           const boutNumber = str(item.ArenaNumber || item.matchNumber || item.boutNumber, 40);
           if (!boutNumber) continue;
           const winnerRaw = str(item.WinnerColor || item.winnerColor || item.winner, 16).toUpperCase();
-          const winnerColor: "BLUE" | "RED" | "" = winnerRaw === "BLUE" ? "BLUE" : winnerRaw === "RED" ? "RED" : "";
+          const winnerColor: "BLUE" | "RED" | "" =
+            winnerRaw === "BLUE" || winnerRaw === "CHUNG" || winnerRaw.includes("青") || winnerRaw.includes("蓝")
+              ? "BLUE"
+              : winnerRaw === "RED" || winnerRaw === "HONG" || winnerRaw.includes("红")
+                ? "RED"
+                : "";
           const entry: WaychampPoomsaePendingResult = isSp
             ? {
                 id: `pm_sp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,

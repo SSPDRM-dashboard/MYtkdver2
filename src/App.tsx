@@ -5518,6 +5518,15 @@ export default function App() {
       r => !r.isDeleted && Number(r.ringNumber) === Number(pending.ringNumber) && r.currentBout && isBoutMatch(r.currentBout.bout, pending.boutNumber)
     );
     const boutNumToApply = targetRing?.currentBout?.bout ?? pending.boutNumber;
+    if (targetRing?.currentBout && (pending.blueTotalGrade || pending.redTotalGrade)) {
+      const nextPts = {
+        ...(targetRing.currentBout.points || {}),
+        ...(pending.blueTotalGrade ? { r1Blue: pending.blueTotalGrade } : {}),
+        ...(pending.redTotalGrade ? { r1Red: pending.redTotalGrade } : {}),
+        r1Winner: pending.winnerColor === 'RED' ? 'Red' : 'Blue',
+      };
+      handlePointsUpdateAppRef.current(targetRing.ringNumber, targetRing.currentBout.bout, nextPts);
+    }
     await executeWinnerSelect(
       pending.ringNumber,
       boutNumToApply,
