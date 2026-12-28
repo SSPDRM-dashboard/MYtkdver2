@@ -290,9 +290,9 @@ const LAST_THROTTLED_WRITE_AT = new Map<string, number>();
 const LAST_EVENT_DEDUPE_BY_MAT = new Map<string, { sig: string; at: number }>();
 const LIVE_TIMER_BY_MAT = new Map<string, { timer: string | number; boutNumber?: string; round?: number | string; lastSeenAt: string }>();
 
-const WAYCHAMP_STATE_TTL_MS = 3_000;
-const STATIC_SYNC_DOC_TTL_MS = 30_000;
-const MATCH_HISTORY_TTL_MS = 30_000;
+const WAYCHAMP_STATE_TTL_MS = 10_000;
+const STATIC_SYNC_DOC_TTL_MS = 60_000;
+const MATCH_HISTORY_TTL_MS = 60_000;
 const PING_WRITE_THROTTLE_MS = 60_000;
 const LIST_WRITE_THROTTLE_MS = 15_000;
 
@@ -1596,19 +1596,28 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       /^\/events-listener\/.+$/i.test(pathname) ||
       /^\/ring\/[^/]+\/events-listener\/.+$/i.test(pathname);
 
-    const docs = isHighFreqPing
+    const isPoomsaePull =
+      /^(?:\/api\/waychamp\/poomsae)?(?:\/venue-management)+\/[^/]+\/(?:match-dp|match-sp|next-match|current-match|load-match|matches|list|match-list|competition-list|schedule)\/?$/i.test(pathname) ||
+      /^\/api\/waychamp\/poomsae\/[^/]+\/(?:match-dp|match-sp|next-match|current-match|load-match|matches|list|match-list|competition-list|schedule)\/?$/i.test(pathname);
+    const isPoomsaeResult =
+      /^(?:\/api\/waychamp\/poomsae)?(?:\/venue-management)+\/[^/]+\/(?:match-result-dp|match-result-sp|match-result)\/?$/i.test(pathname) ||
+      /^\/api\/waychamp\/poomsae\/[^/]+\/(?:match-result-dp|match-result-sp|match-result)\/?$/i.test(pathname);
+
+    const docs = isHighFreqPing || isPoomsaeResult
       ? await batchGetSyncDocs(["tkd_waychamp_state"])
       : isFastEventWrite
         ? await batchGetSyncDocs(["tkd_waychamp_state", "tkd_rings"])
-        : await batchGetSyncDocs([
-            "tkd_waychamp_state",
-            "tkd_rings",
-            "tkd_bout_queue",
-            "tkd_events_v3",
-            "tkd_current_event_v3",
-            "tkd_display_event_name",
-            "tkd_visible_rings_count",
-          ]);
+        : isPoomsaePull
+          ? await batchGetSyncDocs(["tkd_waychamp_state", "tkd_rings", "tkd_bout_queue", "tkd_current_event_v3"])
+          : await batchGetSyncDocs([
+              "tkd_waychamp_state",
+              "tkd_rings",
+              "tkd_bout_queue",
+              "tkd_events_v3",
+              "tkd_current_event_v3",
+              "tkd_display_event_name",
+              "tkd_visible_rings_count",
+            ]);
     const { wc, rings, boutQueue, currentEventId, eventName, eventDate } = loadContextFromDocs(docs);
 
     // Public health/discovery
@@ -2267,11 +2276,123 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         });
       }
 
-      const poomsaeActionMatch = rest.match(/^([^/]+)\/(match-dp|match-sp|match-result-dp|match-result-sp)$/i);
+      const poomsaeActionMatch = rest.match(
+        /^([^/]+)\/(match-dp|match-sp|match-result-dp|match-result-sp|next-match|current-match|load-match|matches|list|match-list|competition-list|schedule|match-result)$/i
+      );
       if (poomsaeActionMatch) {
         const rawRing = decodeURIComponent(poomsaeActionMatch[1]);
         const action = poomsaeActionMatch[2].toLowerCase();
         const { mat, ringNumber } = resolveVenueMatAndRing(rawRing);
+
+        if (action === "matches" || action === "list" || action === "match-list" || action === "competition-list" || action === "schedule") {
+          const { bouts } = buildRingBoutsList(rings, boutQueue, ringNumber, eventName, eventDate);
+          const configs = bouts.map((b) =>
+            formatMatchConfigurationForWaychamp(
+              {
+                bout: b.boutNumber,
+                category: b.category,
+                stage: b.stage,
+                blue_name: b.blueName,
+                blue_club: b.blueClub,
+                red_name: b.redName,
+                red_club: b.redClub,
+              },
+              ringNumber,
+              eventName,
+              eventDate
+            )
+          );
+          pushMemoryLog({
+            id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            timestamp: new Date().toISOString(),
+            endpoint: "poomsae",
+            method,
+            path: originalUrl,
+            query,
+            mat,
+            body: {},
+            summary: `Poomsae MatchList Mat ${mat} (Ring ${ringNumber}) → ${configs.length} match(es)`,
+          });
+          return sendJson(res, 200, configs);
+        }
+
+        if (action === "next-match" || action === "current-match" || action === "load-match") {
+          const ringObj = rings.find((r: any) => Number(r.ringNumber) === ringNumber);
+          const { bouts } = buildRingBoutsList(rings, boutQueue, ringNumber, eventName, eventDate);
+          const selectedSummary = bouts[0] || null;
+          const sourceBout =
+            (selectedSummary && ringObj?.currentBout && String(ringObj.currentBout.bout) === selectedSummary.boutNumber && ringObj.currentBout) ||
+            (selectedSummary && ringObj?.onDeck && String(ringObj.onDeck.bout) === selectedSummary.boutNumber && ringObj.onDeck) ||
+            (selectedSummary && ringObj?.inTheHole && String(ringObj.inTheHole.bout) === selectedSummary.boutNumber && ringObj.inTheHole) ||
+            (selectedSummary && boutQueue.find((q: any) => Number(q.ring) === ringNumber && String(q.bout) === selectedSummary.boutNumber)) ||
+            (selectedSummary
+              ? {
+                  bout: selectedSummary.boutNumber,
+                  category: selectedSummary.category,
+                  stage: selectedSummary.stage,
+                  blue_name: selectedSummary.blueName,
+                  blue_club: selectedSummary.blueClub,
+                  red_name: selectedSummary.redName,
+                  red_club: selectedSummary.redClub,
+                }
+              : null);
+          pushMemoryLog({
+            id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            timestamp: new Date().toISOString(),
+            endpoint: "poomsae",
+            method,
+            path: originalUrl,
+            query,
+            mat,
+            body: {},
+            summary: sourceBout
+              ? `Poomsae NextMatch Mat ${mat} (Ring ${ringNumber}) → #${sourceBout.bout}`
+              : `Poomsae NextMatch Mat ${mat} (Ring ${ringNumber}) → No bout available`,
+          });
+          if (!sourceBout) {
+            return sendJson(res, 404, {
+              status: "no_match",
+              mat,
+              ringNumber,
+              message: `No active or queued bout found for Mat ${mat} (Ring ${ringNumber}).`,
+            });
+          }
+          return sendJson(res, 200, formatMatchConfigurationForWaychamp(sourceBout, ringNumber, eventName, eventDate));
+        }
+
+        if (action === "match-result") {
+          const parsed = parseWaychampPayload(body, query, true);
+          const { nowIso, resolvedBout } = applyIncomingUpdateToState(
+            wc,
+            rings,
+            method,
+            originalUrl,
+            query,
+            body,
+            parsed.winner ? "result" : "poomsae",
+            mat,
+            ringNumber,
+            {
+              ...parsed,
+              action: parsed.winner ? "POOMSAE_MATCH_RESULT" : "POOMSAE_RESULT_POST",
+              eventType: parsed.winner ? "MATCH_FINISHED" : parsed.eventType,
+            },
+            eventName,
+            eventDate
+          );
+          await saveWaychampState(wc);
+          return sendJson(res, 200, {
+            status: "ok",
+            received: true,
+            mat,
+            ringNumber,
+            boutNumber: resolvedBout || null,
+            winner: parsed.winner || null,
+            winType: parsed.winType || null,
+            winnerRecorded: Boolean(parsed.winner && resolvedBout),
+            timestamp: nowIso,
+          });
+        }
 
         const inferPhase = (stageStr: string, catStr: string) => {
           const s = stageStr.trim();
@@ -2421,6 +2542,27 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         const isSp = action === "match-result-sp";
         const str = (v: any, max = 120) => (v === undefined || v === null ? "" : String(v).trim().slice(0, max));
 
+        let hasResultChange = false;
+        const resultSig = (r: WaychampPoomsaePendingResult) =>
+          JSON.stringify({
+            mode: r.mode,
+            mat: r.mat,
+            boutNumber: r.boutNumber,
+            status: r.status,
+            winnerColor: r.winnerColor,
+            rank: r.rank,
+            totalGrade: r.totalGrade,
+            accuracy: r.accuracy,
+            expressive: r.expressive,
+            blueRank: r.blueRank,
+            blueTotalGrade: r.blueTotalGrade,
+            blueAccuracy: r.blueAccuracy,
+            blueExpressive: r.blueExpressive,
+            redRank: r.redRank,
+            redTotalGrade: r.redTotalGrade,
+            redAccuracy: r.redAccuracy,
+            redExpressive: r.redExpressive,
+          });
         for (const item of boundedItems) {
           if (!item || typeof item !== "object") continue;
           const boutNumber = str(item.ArenaNumber || item.matchNumber || item.boutNumber, 40);
@@ -2482,6 +2624,13 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
                 eventName,
                 eventDate,
               };
+          const prevSame = wc.pendingPoomsaeResults.find(
+            (r) => r.mode === entry.mode && r.mat === entry.mat && r.boutNumber === entry.boutNumber
+          );
+          if (prevSame && resultSig(prevSame) === resultSig(entry)) {
+            continue;
+          }
+          hasResultChange = true;
           // Replace duplicate entry for same mode/mat/boutNumber
           wc.pendingPoomsaeResults = wc.pendingPoomsaeResults.filter(
             (r) => !(r.mode === entry.mode && r.mat === entry.mat && r.boutNumber === entry.boutNumber)
@@ -2500,18 +2649,20 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
           query,
           mat,
           body: clampRawPayload(boundedItems),
-          summary: `Poomsae ${isSp ? "SP" : "DP"} Results Mat ${mat} (Ring ${ringNumber}) → ${boundedItems.length} item(s)`,
+          summary: `Poomsae ${isSp ? "SP" : "DP"} Results Mat ${mat} (Ring ${ringNumber}) → ${boundedItems.length} item(s)${hasResultChange ? "" : " (unchanged)"}`,
         });
-        wc.liveMatStatus[mat] = {
-          ...(wc.liveMatStatus[mat] || {}),
-          mat,
-          ringNumber,
-          connected: true,
-          lastSeenAt: nowIso,
-          lastAction: `Poomsae ${isSp ? "SP" : "DP"} Result (${boundedItems.length})`,
-          winner: wc.liveMatStatus[mat]?.winner ?? null,
-        };
-        await saveWaychampState(wc);
+        if (hasResultChange) {
+          wc.liveMatStatus[mat] = {
+            ...(wc.liveMatStatus[mat] || {}),
+            mat,
+            ringNumber,
+            connected: true,
+            lastSeenAt: nowIso,
+            lastAction: `Poomsae ${isSp ? "SP" : "DP"} Result (${boundedItems.length})`,
+            winner: wc.liveMatStatus[mat]?.winner ?? null,
+          };
+          await saveWaychampState(wc);
+        }
         return sendJson(res, 200, {
           status: "ok",
           received: true,
